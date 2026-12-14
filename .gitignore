@@ -3,7 +3,9 @@
 **/*.rs.bk
 
 # Local todo data when TODOLIST_DATA_DIR points inside the checkout
-todos.json
+todos-export.json
+todos.sqlite3
+todos.sqlite3-*
 
 # macOS and Xcode user files
 .DS_Store

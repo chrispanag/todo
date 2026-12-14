@@ -108,11 +108,11 @@ fn bar(c: Colors) -> Div {
 
 impl Todos {
     fn list_view(&self, window: &Window, cx: &mut Context<Self>, c: Colors) -> Div {
+        let quick = self.draft.as_ref();
+        let entering = quick.is_some_and(|draft| draft.has_title(cx));
         let order = self.list.order();
-        let open = order
-            .iter()
-            .take_while(|&&i| !self.list.items[i].done)
-            .count();
+        let open = self.list.open_count();
+        let completed = self.list.items.len() - open;
         let narrow = window.viewport_size().width < px(460.);
         let mut rows = column()
             .id("items")
@@ -125,76 +125,129 @@ impl Todos {
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
         let now = Local::now().naive_local();
-        for (pos, &i) in order.iter().enumerate() {
-            if pos == open {
-                rows = rows.child(
-                    row()
-                        .flex_none()
-                        .mx(px(12.))
-                        .pt(px(15.))
-                        .pb(px(7.))
-                        .text_size(px(12.))
-                        .text_color(c.quiet)
-                        .font_weight(FontWeight::MEDIUM)
-                        .gap(px(12.))
-                        .child(format!("Completed  ·  {}", order.len() - open))
-                        .child(div().h(px(1.)).bg(c.rule).flex_1()),
-                );
-            }
-            rows = rows.child(self.task_row(i, now, narrow, c, cx));
+        for &i in &order[..open] {
+            rows = rows.child(self.task_row(i, now, narrow, entering, c, cx));
         }
-        let content = column()
-            .flex_1()
-            .min_h_0()
-            .key_context("TodoList")
-            .track_focus(&self.focus)
-            .on_action(
-                cx.listener(|this, _: &NewTodo, window, cx| this.edit(None, false, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &EditTodo, window, cx| {
-                this.edit(this.list.selected, false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &Previous, _, cx| {
-                this.list.step(-1);
-                this.reveal(cx)
-            }))
-            .on_action(cx.listener(|this, _: &Next, _, cx| {
-                this.list.step(1);
-                this.reveal(cx)
-            }))
-            .on_action(cx.listener(|this, _: &ToggleDone, _, cx| {
-                if let Some(i) = this.list.selected {
-                    this.commit(|list| list.toggle(i), cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &DeleteTodo, _, cx| this.delete(cx)))
-            .on_action(cx.listener(|this, _: &UndoDelete, _, cx| this.undo_delete(cx)))
-            .child(
+        if let Some(draft) = quick {
+            rows = rows.child(self.quick_add(draft, entering, c, cx));
+        } else if open == 0 && completed > 0 && !self.list.completed_expanded {
+            rows = rows.child(
                 row()
+                    .justify_center()
+                    .py(px(36.))
+                    .gap(px(8.))
+                    .text_color(c.quiet)
+                    .text_size(px(14.))
+                    .child(icon(IconName::Check, 17., c.tint))
+                    .child("All caught up"),
+            );
+        }
+        if completed > 0 {
+            let expanded = self.list.completed_expanded;
+            let chevron = if expanded {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            rows = rows.child(
+                row()
+                    .id("completed")
+                    .role(Role::Button)
+                    .aria_label(format!("Completed, {completed}"))
+                    .aria_expanded(expanded)
+                    .aria_keyshortcuts("Meta+Shift+C")
+                    .cursor_pointer()
                     .flex_none()
-                    .mx(px(24.))
-                    .mb(px(15.))
-                    .justify_between()
-                    .child(
-                        row()
-                            .gap(px(10.))
-                            .child(
+                    .px(px(12.))
+                    .py(px(11.))
+                    .rounded(px(8.))
+                    .hover(|s| s.bg(c.wash))
+                    .text_size(px(12.))
+                    .text_color(c.quiet)
+                    .font_weight(FontWeight::MEDIUM)
+                    .gap(px(6.))
+                    .child(icon(chevron, 14., c.quiet))
+                    .child(format!("Completed  ·  {completed}"))
+                    .child(div().h(px(1.)).bg(c.rule).flex_1())
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_completed(cx))),
+            );
+        }
+        for &i in &order[open..] {
+            rows = rows.child(self.task_row(i, now, narrow, entering, c, cx));
+        }
+        let content = column().flex_1().min_h_0().when(!entering, |s| {
+            s.on_action(cx.listener(|this, _: &input::Undo, _, cx| this.undo(cx)))
+        });
+        // Keep list shortcuts (especially Space and Delete) out of the text input.
+        let content = if quick.is_some() {
+            content
+                .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
+                    cx.stop_propagation();
+                    this.save_draft(!action.secondary, window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                    cx.stop_propagation();
+                    this.close_editor(window, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
+                    cx.stop_propagation();
+                    this.show_details(false, window, cx);
+                }))
+        } else {
+            content
+                .key_context("TodoList")
+                .track_focus(&self.focus)
+                .on_action(
+                    cx.listener(|this, _: &NewTodo, window, cx| this.edit(None, false, window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &EditTodo, window, cx| {
+                    this.edit(this.list.selected, false, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &Previous, _, cx| {
+                    this.list.step(-1);
+                    this.reveal(cx)
+                }))
+                .on_action(cx.listener(|this, _: &Next, _, cx| {
+                    this.list.step(1);
+                    this.reveal(cx)
+                }))
+                .on_action(cx.listener(|this, _: &ToggleDone, _, cx| {
+                    if let Some(i) = this.list.selected {
+                        this.toggle(i, cx);
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &DeleteTodo, _, cx| this.delete(cx)))
+                .on_action(
+                    cx.listener(|this, _: &ToggleCompleted, _, cx| this.toggle_completed(cx)),
+                )
+        };
+        let content = content.child(
+            row()
+                .flex_none()
+                .mx(px(24.))
+                .mb(px(15.))
+                .justify_between()
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(25.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("My todos"),
+                        )
+                        .when(!self.list.items.is_empty(), |s| {
+                            s.child(
                                 div()
-                                    .text_size(px(25.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("My todos"),
+                                    .text_size(px(12.))
+                                    .text_color(c.quiet)
+                                    .mt(px(5.))
+                                    .child(format!("{open} open")),
                             )
-                            .when(!order.is_empty(), |s| {
-                                s.child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(c.quiet)
-                                        .mt(px(5.))
-                                        .child(format!("{open} open")),
-                                )
-                            }),
-                    )
-                    .child(
+                        }),
+                )
+                .when(quick.is_none(), |s| {
+                    s.child(
                         primary("new")
                             .aria_label("New todo")
                             .aria_keyshortcuts("Meta+N")
@@ -206,9 +259,10 @@ impl Todos {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.edit(None, false, window, cx)
                             })),
-                    ),
-            );
-        let content = if order.is_empty() {
+                    )
+                }),
+        );
+        let content = if self.list.items.is_empty() && quick.is_none() {
             content.child(
                 column()
                     .flex_1()
@@ -244,10 +298,111 @@ impl Todos {
         } else {
             content.child(rows)
         };
-        content.when(
-            self.deleted.is_some() || self.list.selected.is_some(),
-            |s| s.child(self.list_footer(narrow, c, cx)),
-        )
+        if quick.is_some() {
+            content.child(self.quick_footer(entering, c, cx))
+        } else {
+            content.when(
+                !self.list.history.is_empty() || self.list.selected.is_some(),
+                |s| s.child(self.list_footer(narrow, c, cx)),
+            )
+        }
+    }
+
+    fn quick_footer(&self, has_title: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+        let close = if has_title { "Cancel" } else { "Done" };
+        bar(c)
+            .child(
+                row()
+                    .id("close-quick")
+                    .role(Role::Button)
+                    .aria_label(close)
+                    .aria_keyshortcuts("Escape")
+                    .cursor_pointer()
+                    .gap(px(6.))
+                    .child(close)
+                    .child(key("esc", c))
+                    .on_click(cx.listener(|this, _, window, cx| this.close_editor(window, cx))),
+            )
+            .when(has_title, |s| {
+                s.child(
+                    row()
+                        .id("add-close")
+                        .role(Role::Button)
+                        .aria_label("Add and close")
+                        .aria_keyshortcuts("Meta+Enter")
+                        .cursor_pointer()
+                        .gap(px(6.))
+                        .child("Add and close")
+                        .child(key("⌘ ↵", c))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_draft(false, window, cx)),
+                        ),
+                )
+            })
+            .when(!has_title && !self.list.history.is_empty(), |s| {
+                s.child(self.undo_button(c, cx))
+            })
+    }
+
+    fn quick_add(&self, draft: &Draft, has_title: bool, c: Colors, cx: &mut Context<Self>) -> Div {
+        row()
+            .flex_none()
+            .mx(px(1.))
+            .my(px(3.))
+            .pl(px(10.))
+            .pr(px(6.))
+            .py(px(6.))
+            .gap(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c.tint)
+            .child(
+                div()
+                    .size(px(18.))
+                    .flex_none()
+                    .rounded_full()
+                    .border(px(1.5))
+                    .border_color(c.tint),
+            )
+            .child(
+                Input::new(&draft.title)
+                    .aria_label("New todo title")
+                    .appearance(false)
+                    .text_size(px(15.))
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                row()
+                    .id("details")
+                    .role(Role::Button)
+                    .aria_label("Add details")
+                    .aria_keyshortcuts("Tab")
+                    .cursor_pointer()
+                    .h(px(32.))
+                    .gap(px(5.))
+                    .text_color(c.quiet)
+                    .text_size(px(12.))
+                    .hover(|s| s.text_color(c.tint))
+                    .child("Details")
+                    .child(key("⇥", c))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.show_details(false, window, cx)),
+                    ),
+            )
+            .child(
+                primary("add")
+                    .aria_label("Add todo")
+                    .aria_keyshortcuts("Enter")
+                    .child("Add")
+                    .child("↵")
+                    .when(!has_title, |s| s.opacity(0.45).cursor_default())
+                    .when(has_title, |s| {
+                        s.on_click(
+                            cx.listener(|this, _, window, cx| this.save_draft(true, window, cx)),
+                        )
+                    }),
+            )
     }
 
     fn task_row(
@@ -255,11 +410,13 @@ impl Todos {
         i: usize,
         now: chrono::NaiveDateTime,
         narrow: bool,
+        busy: bool,
         c: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
-        let item = &self.list.items[i];
-        let active = Some(i) == self.list.selected;
+        let item = &self.list.items[i].todo;
+        let id = self.list.items[i].key.id;
+        let active = self.draft.is_none() && Some(i) == self.list.selected;
         let done = item.done;
         let circle = row()
             .size(px(18.))
@@ -278,13 +435,17 @@ impl Todos {
             .w(px(42.))
             .h(px(44.))
             .flex_none()
-            .cursor_pointer()
             .justify_center()
             .child(circle)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.focus.focus(window, cx);
-                this.commit(|list| list.toggle(i), cx);
-            }));
+            .when(!busy, |s| {
+                s.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(i) = this.list.index(id) {
+                            this.close_editor(window, cx);
+                            this.toggle(i, cx);
+                        }
+                    }))
+            });
         let title = div()
             .text_size(px(15.))
             .line_height(px(21.))
@@ -338,50 +499,53 @@ impl Todos {
             .when(active && !item.description.is_empty(), |s| {
                 s.aria_description(item.description.clone())
             })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.focus.focus(window, cx);
-                this.list.selected = Some(i);
-                if event.click_count() >= 2 {
-                    this.edit(Some(i), false, window, cx);
-                } else {
-                    this.reveal(cx);
-                }
-            }));
+            .when(!busy, |s| {
+                s.cursor_pointer().on_click(cx.listener(
+                    move |this, event: &ClickEvent, window, cx| {
+                        let Some(i) = this.list.index(id) else { return };
+                        this.list.selected = Some(i);
+                        this.close_editor(window, cx);
+                        if event.click_count() >= 2 {
+                            this.edit(Some(i), false, window, cx);
+                        }
+                    },
+                ))
+            });
         div()
             .flex()
             .flex_none()
             .rounded(px(10.))
             .mb(px(1.))
             .when(active, |s| s.bg(c.selected))
-            .when(!active, |s| s.hover(|style| style.bg(c.wash)))
+            .when(busy, |s| s.opacity(0.55))
+            .when(!active && !busy, |s| s.hover(|style| style.bg(c.wash)))
             .child(check)
             .child(details)
     }
 
+    fn undo_button(&self, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+        row()
+            .id("undo")
+            .role(Role::Button)
+            .aria_label("Undo")
+            .aria_keyshortcuts("Meta+Z")
+            .gap(px(6.))
+            .cursor_pointer()
+            .text_color(c.tint)
+            .child(icon(IconName::Undo2, 15., c.tint))
+            .child("Undo")
+            .child(key("⌘Z", c))
+            .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
+    }
+
     fn list_footer(&self, narrow: bool, c: Colors, cx: &mut Context<Self>) -> Div {
-        let mut footer = bar(c);
-        if self.deleted.is_some() {
-            footer = footer
-                .when(self.list.selected.is_none(), |s| s.child("Todo deleted"))
-                .child(
-                    row()
-                        .id("undo")
-                        .role(Role::Button)
-                        .aria_label("Undo delete")
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .text_color(c.tint)
-                        .child(icon(IconName::Undo2, 15., c.tint))
-                        .child("Undo")
-                        .child(key("⌘Z", c))
-                        .on_click(cx.listener(|this, _, _, cx| this.undo_delete(cx))),
-                );
-        }
+        let mut footer = bar(c).when(!self.list.history.is_empty(), |s| {
+            s.child(self.undo_button(c, cx))
+        });
         if let Some(i) = self.list.selected {
-            let done = self.list.items[i].done;
+            let done = self.list.items[i].todo.done;
             footer = footer
-                .when(self.deleted.is_none(), |s| {
+                .when(self.list.history.is_empty(), |s| {
                     s.child(
                         row()
                             .gap(px(5.))
@@ -439,15 +603,18 @@ impl Todos {
         cx: &mut Context<Self>,
         c: Colors,
     ) -> Div {
-        let has_title = !draft.title.read(cx).value().trim().is_empty();
+        let has_title = draft.has_title(cx);
         let now = Local::now().naive_local();
-        let deadline = Deadline::parse(&draft.deadline.read(cx).value(), now);
+        let deadline = draft.resolved_deadline;
         let valid = has_title && deadline.is_ok();
         let (hint, color) = match deadline {
             Err(message) => (message.to_owned(), c.late),
-            Ok(None) => ("YYYY-MM-DD, HH:MM or both".to_owned(), c.quiet),
+            Ok(None) => (
+                "Try “next Monday”, “end of month” or 14:30".to_owned(),
+                c.quiet,
+            ),
             Ok(Some(d)) => {
-                let (urgency, label) = d.label(now);
+                let (urgency, label) = d.preview(now);
                 (
                     label,
                     if urgency == Urgency::Overdue {
@@ -459,13 +626,22 @@ impl Todos {
             }
         };
         let deadline_focused = draft.deadline.read(cx).focus_handle(cx).is_focused(window);
+        let conflict = self.draft_changed();
+        let label = if conflict { "Save as new" } else { "Save" };
         let mut save = primary("save")
-            .aria_label("Save")
-            .aria_keyshortcuts("Meta+Enter")
-            .child("Save")
-            .child(div().text_size(px(12.)).opacity(0.85).child("⌘ ↵"));
+            .aria_label(label)
+            .child(label)
+            .when(!conflict, |s| {
+                s.aria_keyshortcuts("Meta+Enter")
+                    .child(div().text_size(px(12.)).opacity(0.85).child("⌘ ↵"))
+            });
         if valid {
-            save = save.on_click(cx.listener(|this, _, window, cx| this.save_draft(window, cx)));
+            save = save.on_click(cx.listener(move |this, _, window, cx| {
+                if conflict {
+                    this.draft.as_mut().unwrap().original = None;
+                }
+                this.save_draft(false, window, cx);
+            }));
         } else {
             save = save.opacity(0.45).cursor_default();
         }
@@ -484,7 +660,7 @@ impl Todos {
                         .is_focused(window)
                 {
                     cx.stop_propagation();
-                    this.save_draft(window, cx);
+                    this.save_draft(false, window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
@@ -510,7 +686,7 @@ impl Todos {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.quiet)
-                            .child(if draft.index.is_some() {
+                            .child(if draft.original.is_some() {
                                 "Edit todo"
                             } else {
                                 "New todo"
@@ -587,6 +763,9 @@ impl Todos {
                             )
                             .child(
                                 div()
+                                    .id("deadline-preview")
+                                    .role(Role::Status)
+                                    .aria_label(hint.clone())
                                     .pl(px(1.))
                                     .text_size(px(12.))
                                     .text_color(color)
@@ -664,26 +843,37 @@ impl Render for Todos {
             );
         }
         root = root.on_action(cx.listener(|this, _: &SetDeadline, window, cx| {
-            if let Some(draft) = &this.draft {
-                draft.focus_deadline(window, cx);
+            if this.draft.is_some() {
+                this.show_details(true, window, cx);
             } else {
                 this.edit(this.list.selected, true, window, cx);
             }
         }));
-        if let Some(error) = &self.save_error {
+        let error = if self.draft_changed() {
+            Some(
+                "This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.",
+            )
+        } else {
+            self.save_error.as_deref()
+        };
+        if let Some(error) = error {
             root = root.child(
                 div()
                     .px(px(22.))
                     .pb(px(8.))
                     .text_color(c.late)
                     .text_size(px(13.))
-                    .child(format!("Couldn't save. {error}")),
+                    .child(error.to_owned()),
             );
         }
-        root.child(if let Some(draft) = &self.draft {
-            self.editor_view(draft, window, cx, c)
-        } else {
-            self.list_view(window, cx, c)
-        })
+        root.child(
+            if let Some(draft) = &self.draft
+                && !draft.quick
+            {
+                self.editor_view(draft, window, cx, c)
+            } else {
+                self.list_view(window, cx, c)
+            },
+        )
     }
 }

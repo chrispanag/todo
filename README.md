@@ -1,32 +1,70 @@
 # Todos for macOS
 
-Todos is a small Rust app built with GPUI. Press **⌘N**, type a title and press **Return** to add your first todo. Select a row to see its description. Double-click it or press **Return** to edit the full text.
+Todos is a small Rust app built with GPUI. Press **⌘N** or click **New todo** to start Quick Add. Type a title and press **Return**. The field stays ready for the next todo. Press **Return** on an empty field or **Esc** to finish. **⌘Return** adds one todo and closes Quick Add.
+
+For more detail, click **Details** or press **Tab** to add a description, or press **⌘D** to set a deadline. Your title carries over. Select a saved todo to see its description. Double-click it or press **Return** to edit it.
+
+Checking off a todo selects the next open one, or the previous one at the end of the list. Completed todos start collapsed. Click **Completed** or press **⇧⌘C** to show or hide them.
+
+Press **⌘Z** repeatedly in the list to undo additions, edits, deadline changes, completions, reopenings and deletions. Quick Add undoes typing first and can undo saved changes when the field is empty. Undo history lasts until you quit.
 
 ## Keyboard shortcuts
 
 | Key | In the list | In the editor |
 | --- | --- | --- |
-| ⌘N | Add a todo | |
+| ⌘N | Open Quick Add | |
 | ↑ / ↓ | Select a todo | Move through text |
 | Return | Edit the selected todo | Save from the title or deadline, or insert a line break in the description |
 | Space | Mark done or reopen | Type a space |
+| ⇧⌘C | Show or hide completed todos | |
 | ⌘D | Edit the selected deadline | Select the deadline field |
 | Tab / Shift-Tab | | Move between fields |
 | ⌘Return | | Save changes |
 | Esc | | Discard the draft |
 | ⌘⌫ | Delete the selected todo | Delete text to the start of the line |
-| ⌘Z | Restore the last deletion before another change or quit | Undo text edits |
+| ⌘Z | Undo the last saved change | Undo text edits |
 
 ## Deadlines
 
-- Type a date such as `2027-01-15` for an all-day deadline. It becomes overdue the next day.
-- Type `09:00` for the next local occurrence of 9 AM. The preview shows which day will be saved.
-- Type `2027-01-15 09:00` to specify both. Dates and times use the Mac’s local clock.
-- Clear the field to remove a deadline. Due and overdue labels appear in the app only.
+Press **⌘D** and type a date, time or short English phrase. The preview shows the local date and time that will be saved. It stays fixed until you change the deadline text. When you reopen a todo, the field shows the exact date and time.
+
+| What to type | How Todos reads it |
+| --- | --- |
+| `today`, `tomorrow`, `day after tomorrow`, `2027-01-15` | All day, overdue the following day |
+| `next Monday`, `Fri` | The first matching weekday after today, even if today is that weekday |
+| `in 3 days`, `next week`, `in 2 weeks` | All day, counting from today |
+| `in one month`, `in 2 months`, `next year` | The same day of the month, or the last day if the target month is shorter |
+| `beginning of next week`, `end of this week`, `end of next week` | Monday or Sunday of the specified week |
+| `end of the month`, `start of next month`, `last day of this year` | The first or last calendar day of that month or year |
+| `today at noon`, `tomorrow 9am`, `next Mon at 4:30 pm`, `in 2 weeks at 17:00` | That day at the given time, even if it has passed |
+| `in 30 minutes`, `in an hour`, `in 2h` | A timed deadline counted from the current minute |
+| `09:00`, `5pm`, `noon`, `midnight` | The next occurrence of that time |
+| `2027-01-15 09:00` | An exact local date and time |
+
+Add a time to any day, as in `end of next week at 5pm`. Without a time, the deadline lasts all day. Weeks run from Monday through Sunday, so `end of this week` on Sunday means today.
+
+Capitalization is optional. You can spell out numbers from one through twelve or use digits. Shortcuts include `m` for minutes, `h` for hours, `d` for days, `w` for weeks, `mo` for months and `y` for years.
+
+Clear the field to remove the deadline. Due and overdue labels appear in the app only.
 
 ## Data
 
-Todos writes confirmed changes to `~/Library/Application Support/Todos/todos.json`. The app uses a temporary file in the same folder and replaces the previous file after writing. If the file cannot be read, fix or restore it and press **⌘R** to retry. Quit the app before replacing the file manually.
+Todos stores your list locally in `~/Library/Application Support/Todos/todos.sqlite3`. The first launch or command creates an empty database. If the database cannot be opened, press **⌘R** to retry.
+
+Each change commits in its own SQLite transaction. Other instances on this Mac can add todos concurrently. The window checks for changes every two seconds and when it regains focus. If a todo changes elsewhere while you're editing it, choose **Save as new** to keep your draft as a separate todo, or press **Esc** to see the latest list. Undo skips todos changed by another writer.
+
+Keep the database on a local disk with its `-wal` and `-shm` files. Cloud sync isn't enabled. Each todo has a UUID and a revision. The database tracks the latest pending revision for each todo, including deletion markers, in the same transaction as the change.
+
+### Scripts and JSON export
+
+After building the app, run these commands from the project root to add a todo or export a snapshot without opening a window.
+
+```sh
+target/release/todolist --add "Buy coffee"
+target/release/todolist --export-json > todos-export.json
+```
+
+The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos. It omits deleted items, IDs and revision history.
 
 For a separate test list, set `TODOLIST_DATA_DIR` to a different folder when launching the executable.
 

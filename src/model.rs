@@ -1,7 +1,10 @@
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
-use serde::{Deserialize, Serialize};
+mod deadline_input;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Todo {
     pub title: String,
     pub description: String,
@@ -23,41 +26,6 @@ pub enum Urgency {
 }
 
 impl Deadline {
-    // Resolve time-only input once. Editing a saved item always uses the full date.
-    pub fn parse(raw: &str, now: NaiveDateTime) -> Result<Option<Self>, &'static str> {
-        const HINT: &str = "Use YYYY-MM-DD, HH:MM or both.";
-        let text = raw.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let date = |s: &str| {
-            NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .ok()
-                .filter(|d| d.year() > 0 && d.format("%Y-%m-%d").to_string() == s)
-                .ok_or(HINT)
-        };
-        let time = |s: &str| {
-            NaiveTime::parse_from_str(s, "%H:%M")
-                .ok()
-                .filter(|t| t.format("%H:%M").to_string() == s)
-                .ok_or(HINT)
-        };
-        let due = if let Some((d, t)) = text.split_once(' ') {
-            Self::At(date(d)?.and_time(time(t)?))
-        } else if text.contains(':') {
-            let t = time(text)?;
-            let d = if t > now.time() {
-                now.date()
-            } else {
-                now.date().succ_opt().ok_or(HINT)?
-            };
-            Self::At(d.and_time(t))
-        } else {
-            Self::Day(date(text)?)
-        };
-        Ok(Some(due))
-    }
-
     pub fn input(self) -> String {
         match self {
             Self::Day(day) => day.to_string(),
@@ -65,21 +33,51 @@ impl Deadline {
         }
     }
 
-    pub fn label(self, now: NaiveDateTime) -> (Urgency, String) {
-        let (day, time) = match self {
-            Self::Day(d) => (d, None),
-            Self::At(at) => (at.date(), Some(at.format("%H:%M").to_string())),
-        };
-        let today = now.date();
+    fn date(self) -> NaiveDate {
+        match self {
+            Self::Day(d) => d,
+            Self::At(at) => at.date(),
+        }
+    }
+
+    fn urgency(self, now: NaiveDateTime) -> Urgency {
         let late = match self {
-            Self::Day(d) => d < today,
+            Self::Day(d) => d < now.date(),
             Self::At(at) => at < now,
         };
+        if late {
+            Urgency::Overdue
+        } else if self.date() == now.date() {
+            Urgency::Today
+        } else {
+            Urgency::Later
+        }
+    }
+
+    pub fn preview(self, now: NaiveDateTime) -> (Urgency, String) {
+        let urgency = self.urgency(now);
+        let prefix = if urgency == Urgency::Overdue {
+            "Overdue · "
+        } else {
+            ""
+        };
+        let day = self.date().format("%a, %b %-d, %Y");
+        let time = match self {
+            Self::Day(_) => "All day".to_owned(),
+            Self::At(at) => at.format("%H:%M").to_string(),
+        };
+        (urgency, format!("{prefix}{day} · {time}"))
+    }
+
+    pub fn label(self, now: NaiveDateTime) -> (Urgency, String) {
+        let day = self.date();
+        let today = now.date();
+        let urgency = self.urgency(now);
         if day == today
-            && late
-            && let Some(t) = &time
+            && urgency == Urgency::Overdue
+            && let Self::At(at) = self
         {
-            return (Urgency::Overdue, format!("Overdue · {t}"));
+            return (urgency, at.format("Overdue · %H:%M").to_string());
         }
         let mut label = if day == today {
             "Today".into()
@@ -90,41 +88,104 @@ impl Deadline {
         } else {
             day.format("%b %-d, %Y").to_string()
         };
-        if let Some(t) = time {
-            label.push_str(&format!(" · {t}"));
+        if let Self::At(at) = self {
+            label.push_str(&at.format(" · %H:%M").to_string());
         }
-        if late {
-            (Urgency::Overdue, format!("Overdue · {label}"))
-        } else if day == today {
-            (Urgency::Today, label)
-        } else {
-            (Urgency::Later, label)
+        if urgency == Urgency::Overdue {
+            label = format!("Overdue · {label}");
         }
+        (urgency, label)
     }
 }
 
-/// Keep insertion order within each section. Selection indexes the original vector.
-#[derive(Clone, Debug, Default)]
+/// Position is local insertion order. Identity and optimistic writes use the UUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub id: Uuid,
+    pub position: i64,
+    pub revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub key: Key,
+    pub todo: Todo,
+}
+
+#[derive(Debug)]
+pub struct Undo {
+    pub key: Key,
+    pub before: Option<Todo>,
+    previous_selection: Option<Uuid>,
+}
+
+#[derive(Debug, Default)]
 pub struct List {
-    pub items: Vec<Todo>,
+    pub items: Vec<Record>,
     pub selected: Option<usize>,
+    pub completed_expanded: bool,
+    pub history: Vec<Undo>,
 }
 
 impl List {
-    pub fn new(items: Vec<Todo>) -> Self {
-        let mut list = Self {
+    pub fn new(items: Vec<Record>) -> Self {
+        Self {
+            selected: items.iter().position(|item| !item.todo.done),
             items,
-            selected: None,
-        };
-        list.selected = list.order().first().copied();
-        list
+            ..Self::default()
+        }
     }
 
+    pub fn index(&self, id: Uuid) -> Option<usize> {
+        self.items.iter().position(|item| item.key.id == id)
+    }
+
+    fn selected_id(&self) -> Option<Uuid> {
+        self.selected.map(|i| self.items[i].key.id)
+    }
+
+    pub fn refresh(&mut self, items: Vec<Record>) {
+        let selection = self.selected_id();
+        // Keep undo for unrelated todos. Never rebase local undo over a remote edit.
+        let at = |rows: &[Record], position| {
+            rows.binary_search_by_key(&position, |r| r.key.position)
+                .ok()
+                .map(|i| rows[i].key)
+        };
+        self.history.retain(|entry| {
+            let position = entry.key.position;
+            at(&self.items, position) == at(&items, position)
+        });
+        self.items = items;
+        self.selected = selection
+            .and_then(|id| self.index(id))
+            .filter(|&i| self.completed_expanded || !self.items[i].todo.done)
+            .or_else(|| self.items.iter().position(|item| !item.todo.done))
+            .or_else(|| (self.completed_expanded && !self.items.is_empty()).then_some(0));
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.items.iter().filter(|item| !item.todo.done).count()
+    }
+
+    /// Only visible rows participate in keyboard navigation and scrolling.
     pub fn order(&self) -> Vec<usize> {
         let indices = 0..self.items.len();
-        let open = indices.clone().filter(|&i| !self.items[i].done);
-        let completed = indices.filter(|&i| self.items[i].done);
+        let open = indices.clone().filter(|&i| !self.items[i].todo.done);
+        let completed = indices.filter(|&i| self.completed_expanded && self.items[i].todo.done);
         open.chain(completed).collect()
+    }
+
+    pub fn toggle_completed(&mut self) {
+        if self.items.iter().all(|item| !item.todo.done) {
+            return;
+        }
+        self.completed_expanded = !self.completed_expanded;
+        if !self.completed_expanded && self.selected.is_some_and(|i| self.items[i].todo.done) {
+            self.selected = self.items.iter().rposition(|item| !item.todo.done);
+        } else if self.selected.is_none() && self.completed_expanded {
+            self.selected = Some(0);
+        }
     }
 
     pub fn step(&mut self, offset: isize) {
@@ -132,29 +193,73 @@ impl List {
         if let Some(pos) = order.iter().position(|&i| Some(i) == self.selected) {
             let next = pos.saturating_add_signed(offset).min(order.len() - 1);
             self.selected = Some(order[next]);
-        }
-    }
-
-    pub fn save(&mut self, index: Option<usize>, item: Todo) {
-        if let Some(i) = index {
-            self.items[i] = item;
-            self.selected = Some(i);
         } else {
-            self.items.push(item);
-            self.selected = Some(self.items.len() - 1);
+            self.selected = order.first().copied();
         }
     }
 
-    pub fn toggle(&mut self, i: usize) {
-        self.items[i].done = !self.items[i].done;
-        self.selected = Some(i);
+    /// Apply one successful write. Failed writes never mutate the UI or undo history.
+    pub fn apply(&mut self, key: Key, value: Option<Todo>) {
+        let previous_selection = self.selected_id();
+        let before = if let Some(todo) = value {
+            let (i, old) = self.put(Record { key, todo });
+            self.selected = if old.as_ref().is_some_and(|t| !t.done) && self.items[i].todo.done {
+                // Stay in the open section, even when Completed is expanded.
+                (i + 1..self.items.len())
+                    .find(|&j| !self.items[j].todo.done)
+                    .or_else(|| self.items[..i].iter().rposition(|item| !item.todo.done))
+            } else {
+                Some(i)
+            };
+            old
+        } else {
+            let i = self.index(key.id).unwrap();
+            let pos = self.order().iter().position(|&id| id == i).unwrap();
+            let old = self.items.remove(i);
+            let order = self.order();
+            self.selected = order.get(pos).or(order.last()).copied();
+            Some(old.todo)
+        };
+        self.history.push(Undo {
+            key,
+            before,
+            previous_selection,
+        });
     }
 
-    pub fn delete(&mut self, i: usize) {
-        let pos = self.order().iter().position(|&id| id == i).unwrap();
-        self.items.remove(i);
-        let order = self.order();
-        self.selected = order.get(pos).or(order.last()).copied();
+    fn put(&mut self, item: Record) -> (usize, Option<Todo>) {
+        match self
+            .items
+            .binary_search_by_key(&item.key.position, |r| r.key.position)
+        {
+            Ok(i) => {
+                debug_assert_eq!(self.items[i].key.id, item.key.id);
+                (i, Some(std::mem::replace(&mut self.items[i], item).todo))
+            }
+            Err(i) => {
+                self.items.insert(i, item);
+                (i, None)
+            }
+        }
+    }
+
+    pub fn apply_undo(&mut self, key: Key) {
+        let change = self.history.pop().unwrap();
+        debug_assert_eq!(change.key.id, key.id);
+        self.selected = if let Some(todo) = change.before {
+            Some(self.put(Record { key, todo }).0)
+        } else {
+            self.items.remove(self.index(key.id).unwrap());
+            change.previous_selection.and_then(|id| self.index(id))
+        };
+        // Undo is itself a new revision. Earlier local actions on this todo
+        // now expect that revision, even if other todos were edited in between.
+        if let Some(previous) = self.history.iter_mut().rev().find(|u| u.key.id == key.id) {
+            previous.key = key;
+        }
+        if self.selected.is_some_and(|i| self.items[i].todo.done) {
+            self.completed_expanded = true;
+        }
     }
 }
 
@@ -167,6 +272,148 @@ mod tests {
             .unwrap()
             .and_hms_opt(16, 0, 0)
             .unwrap()
+    }
+
+    #[test]
+    fn relative_days_resolve_once_and_reopen_as_exact_dates() {
+        // Thursday afternoon, with both a month and a year boundary ahead.
+        for (text, expected) in [
+            ("today", "2026-12-31"),
+            ("today at noon", "2026-12-31 12:00"),
+            ("tomorrow", "2027-01-01"),
+            ("day after tomorrow at midnight", "2027-01-02 00:00"),
+            ("next monday", "2027-01-04"),
+            ("  NeXt   Mon  AT 9:05 AM  ", "2027-01-04 09:05"),
+            ("Fri 18:30", "2027-01-01 18:30"),
+            ("next Thursday", "2027-01-07"),
+            ("next week", "2027-01-07"),
+            ("in a day at 4pm", "2027-01-01 16:00"),
+            ("in 2 weeks", "2027-01-14"),
+            ("in 2w at 12am", "2027-01-14 00:00"),
+            ("in 3 days at 12:30pm", "2027-01-03 12:30"),
+            ("in one month", "2027-01-31"),
+            ("in two months at 5pm", "2027-02-28 17:00"),
+            ("beginning of next week", "2027-01-04"),
+            ("end of this week", "2027-01-03"),
+            ("end of next week", "2027-01-10"),
+            ("end of the month", "2026-12-31"),
+            ("start of next month at noon", "2027-01-01 12:00"),
+            ("last day of next year", "2027-12-31"),
+            ("2027-01-03 at noon", "2027-01-03 12:00"),
+        ] {
+            let due = Deadline::parse(text, now()).unwrap().unwrap();
+            assert_eq!(due.input(), expected, "{text}");
+            let later = now() + chrono::Duration::days(30);
+            assert_eq!(Deadline::parse(&due.input(), later), Ok(Some(due)));
+        }
+    }
+
+    #[test]
+    fn calendar_offsets_clamp_only_when_the_target_month_is_shorter() {
+        let january = NaiveDate::from_ymd_opt(2028, 1, 31)
+            .unwrap()
+            .and_time(now().time());
+        for (text, expected) in [
+            ("in a month", "2028-02-29"),
+            ("in 1mo", "2028-02-29"),
+            ("next month at 9am", "2028-02-29 09:00"),
+            ("in 2 months", "2028-03-31"),
+            ("in twelve months", "2029-01-31"),
+            ("beginning of the month", "2028-01-01"),
+            ("end of next month", "2028-02-29"),
+            ("first day of the next year", "2029-01-01"),
+        ] {
+            assert_eq!(
+                Deadline::parse(text, january).unwrap().unwrap().input(),
+                expected,
+                "{text}"
+            );
+        }
+        let leap_day = NaiveDate::from_ymd_opt(2028, 2, 29)
+            .unwrap()
+            .and_time(now().time());
+        for text in ["next year", "in one year", "in 12mo"] {
+            assert_eq!(
+                Deadline::parse(text, leap_day).unwrap().unwrap().input(),
+                "2029-02-28",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn calendar_weeks_run_from_monday_through_sunday_inclusive() {
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_time(now().time());
+        for offset in 0..7 {
+            let day = monday + chrono::Duration::days(offset);
+            for (text, expected) in [
+                ("start of this week", "2026-12-14"),
+                ("end of the week", "2026-12-20"),
+                ("Beginning of NEXT week at 8:30 am", "2026-12-21 08:30"),
+                ("at the end of next week", "2026-12-27"),
+                ("end of month at noon", "2026-12-31 12:00"),
+            ] {
+                assert_eq!(
+                    Deadline::parse(text, day).unwrap().unwrap().input(),
+                    expected,
+                    "{text} on {day}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_clocks_roll_forward_but_explicit_days_stay_put() {
+        for (text, expected) in [
+            ("noon", "2027-01-01 12:00"),
+            ("midnight", "2027-01-01 00:00"),
+            ("at 5pm", "2026-12-31 17:00"),
+            ("4 pm", "2027-01-01 16:00"),
+            ("9:30am", "2027-01-01 09:30"),
+            ("today at 9:30am", "2026-12-31 09:30"),
+        ] {
+            assert_eq!(
+                Deadline::parse(text, now()).unwrap().unwrap().input(),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_intervals_use_minute_precision_and_can_cross_midnight() {
+        let start = now().date().and_hms_opt(23, 45, 37).unwrap();
+        for (text, expected) in [
+            ("in 5m", "2026-12-31 23:50"),
+            ("in 30 minutes", "2027-01-01 00:15"),
+            ("in an hour", "2027-01-01 00:45"),
+            ("in 2h", "2027-01-01 01:45"),
+        ] {
+            assert_eq!(
+                Deadline::parse(text, start).unwrap().unwrap().input(),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn editor_shows_the_resolved_date_and_flags_past_times() {
+        let day = Deadline::parse("next monday", now()).unwrap().unwrap();
+        assert_eq!(
+            day.preview(now()),
+            (Urgency::Later, "Mon, Jan 4, 2027 · All day".into())
+        );
+        let due = Deadline::parse("today at noon", now()).unwrap().unwrap();
+        assert_eq!(
+            due.preview(now()),
+            (
+                Urgency::Overdue,
+                "Overdue · Thu, Dec 31, 2026 · 12:00".into()
+            )
+        );
     }
 
     #[test]
@@ -207,7 +454,28 @@ mod tests {
             "7:1",
             "12:60",
             "2026-05-01 23:61",
-            "tomorrow",
+            "tomorrow at",
+            "tomorrow 13pm",
+            "today at 0:30am",
+            "next",
+            "next monday at noon please",
+            "tomorrow at 25:00",
+            "in -1 hour",
+            "in 0 days",
+            "in 2",
+            "in 3 hours at 11am",
+            "in 18446744073709551615 weeks",
+            "in 18446744073709551615 days",
+            "in 99999999999999999 hours",
+            "in 5000000 days",
+            "in 4294967296 months",
+            "in 18446744073709551615 years",
+            "in 0mo",
+            "beginning of next",
+            "end of this week at",
+            "end of the month at 24:01",
+            "end of next week extra",
+            "9999-12-31 at 9:60pm",
         ] {
             assert!(Deadline::parse(bad, now()).is_err(), "{bad}");
         }
@@ -231,50 +499,166 @@ mod tests {
         );
     }
 
+    fn key(position: i64) -> Key {
+        Key {
+            id: Uuid::new_v4(),
+            position,
+            revision: 1,
+        }
+    }
+
+    fn next(key: Key) -> Key {
+        Key {
+            revision: key.revision + 1,
+            ..key
+        }
+    }
+
+    fn sample(todos: Vec<Todo>) -> List {
+        List::new(
+            todos
+                .into_iter()
+                .enumerate()
+                .map(|(i, todo)| Record {
+                    key: key(i as i64 + 1),
+                    todo,
+                })
+                .collect(),
+        )
+    }
+
+    fn toggle(list: &mut List, i: usize) {
+        let mut todo = list.items[i].todo.clone();
+        todo.done = !todo.done;
+        list.apply(next(list.items[i].key), Some(todo));
+    }
+
+    fn undo(list: &mut List) {
+        list.apply_undo(next(list.history.last().unwrap().key));
+    }
+
     #[test]
     fn editing_preserves_order_and_only_changes_one_of_two_matching_titles() {
         let item = Todo {
             title: "Coffee".into(),
             ..Todo::default()
         };
-        let mut list = List::new(vec![item.clone(), item.clone()]);
-        list.toggle(0);
-        let mut edited = list.items[0].clone();
+        let mut list = sample(vec![item.clone(), item.clone()]);
+        toggle(&mut list, 0);
+        list.toggle_completed();
+        let mut edited = list.items[0].todo.clone();
         edited.description = "Decaf".into();
-        list.save(Some(0), edited);
+        list.apply(next(list.items[0].key), Some(edited));
         assert_eq!(list.order(), [1, 0]);
-        assert_eq!(list.items[1], item);
-        assert_eq!(list.items[0].description, "Decaf");
+        assert_eq!(list.items[1].todo, item);
+        assert_eq!(list.items[0].todo.description, "Decaf");
         assert_eq!(list.selected, Some(0));
     }
 
-    #[test]
-    fn selection_follows_toggles_and_deletions_across_sections() {
-        let mut list = List::default();
-        for title in ["a", "b", "c"] {
-            list.save(
-                None,
-                Todo {
-                    title: title.into(),
-                    ..Todo::default()
-                },
-            );
+    fn todo(title: &str) -> Todo {
+        Todo {
+            title: title.into(),
+            ..Todo::default()
         }
-        list.step(-1);
-        assert_eq!(list.selected, Some(1));
-        list.toggle(1);
-        assert_eq!(list.order(), [0, 2, 1]);
-        assert_eq!(list.selected, Some(1));
-        list.step(-1);
-        assert_eq!(list.selected, Some(2));
-        list.delete(2);
-        assert_eq!(list.selected, Some(1));
-        list.toggle(1);
-        assert!(!list.items[1].done);
-        list.delete(0);
+    }
+
+    #[test]
+    fn completion_prefers_next_then_previous_and_never_reopens_the_last_item() {
+        let mut list = sample(vec![todo("a"), todo("b"), todo("c"), todo("d")]);
+        toggle(&mut list, 2);
+        assert_eq!(list.selected, Some(3));
+        list.toggle_completed();
+        toggle(&mut list, 1);
+        assert_eq!(list.order(), [0, 3, 1, 2]);
+        assert_eq!(list.selected, Some(3));
+        toggle(&mut list, 3);
         assert_eq!(list.selected, Some(0));
-        list.delete(0);
-        list.step(1);
+        toggle(&mut list, 0);
         assert_eq!(list.selected, None);
+        assert_eq!(list.open_count(), 0);
+        list.step(1);
+        assert_eq!(list.selected, Some(0));
+        toggle(&mut list, 1);
+        assert!(!list.items[1].todo.done);
+        assert_eq!(list.selected, Some(1));
+    }
+
+    #[test]
+    fn collapsing_completed_hides_rows_from_navigation_and_deletion() {
+        let mut list = sample(vec![todo("a"), todo("b"), todo("c")]);
+        toggle(&mut list, 1);
+        assert_eq!(list.order(), [0, 2]);
+        list.step(1);
+        assert_eq!(list.selected, Some(2));
+        list.toggle_completed();
+        list.step(1);
+        assert_eq!(list.selected, Some(1));
+        list.toggle_completed();
+        assert_eq!(list.selected, Some(2));
+        list.apply(next(list.items[2].key), None);
+        assert_eq!(list.selected, Some(0));
+        list.apply(next(list.items[0].key), None);
+        list.step(1);
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.selected, None);
+        let mut reloaded = List::new(list.items);
+        assert_eq!(reloaded.selected, None);
+        assert!(reloaded.order().is_empty());
+        reloaded.toggle_completed();
+        assert_eq!(reloaded.selected, Some(0));
+        reloaded.toggle_completed();
+        assert_eq!(reloaded.selected, None);
+    }
+
+    #[test]
+    fn undo_reverses_a_sequence_of_adds_edits_deadlines_toggles_and_deletes() {
+        let mut list = List::default();
+        list.apply(key(1), Some(todo("one")));
+        list.apply(key(2), Some(todo("two")));
+        let mut updated = todo("revised");
+        updated.description = "notes".into();
+        list.apply(next(list.items[1].key), Some(updated.clone()));
+        let mut scheduled = updated.clone();
+        scheduled.deadline = Some(Deadline::At(now()));
+        list.apply(next(list.items[1].key), Some(scheduled.clone()));
+        toggle(&mut list, 1);
+        list.apply(next(list.items[0].key), None);
+        assert_eq!(list.selected, None);
+
+        undo(&mut list);
+        assert_eq!(list.selected, Some(0));
+        assert_eq!(list.items[0].todo, todo("one"));
+        undo(&mut list);
+        assert_eq!(list.items[1].todo, scheduled);
+        assert_eq!(list.selected, Some(1));
+        undo(&mut list);
+        assert_eq!(list.items[1].todo, updated);
+        undo(&mut list);
+        assert_eq!(list.items[1].todo, todo("two"));
+        undo(&mut list);
+        assert_eq!(list.selected, Some(0));
+        undo(&mut list);
+        assert!(list.items.is_empty());
+        assert_eq!(list.selected, None);
+    }
+
+    #[test]
+    fn undo_reveals_a_restored_completed_item_even_after_collapsing() {
+        let mut list = sample(vec![todo("a"), todo("b")]);
+        toggle(&mut list, 0);
+        toggle(&mut list, 1);
+        list.toggle_completed();
+        list.apply(next(list.items[0].key), None);
+        list.toggle_completed();
+        undo(&mut list);
+        assert_eq!(list.selected, Some(0));
+        assert_eq!(list.order(), [0, 1]);
+        assert!(list.items[0].todo.done);
+        toggle(&mut list, 0);
+        list.toggle_completed();
+        undo(&mut list);
+        assert_eq!(list.selected, Some(0));
+        assert!(list.completed_expanded);
+        assert_eq!(list.open_count(), 0);
     }
 }
