@@ -1,0 +1,16 @@
+# Cargo builds, the packaged app, and the Swift module cache
+/target/
+**/*.rs.bk
+
+# Local todo data when TODOLIST_DATA_DIR points inside the checkout
+todos.json
+
+# macOS and Xcode user files
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Local environment overrides
+.env
+.env.*
+!.env.example
