@@ -6,21 +6,27 @@ For more detail, click **Details** or press **Tab** to add a description, or pre
 
 Checking off a todo selects the next open one, or the previous one at the end of the list. Completed todos start collapsed. Click **Completed** or press **⇧⌘C** to show or hide them.
 
-Press **⌘Z** repeatedly in the list to undo additions, edits, deadline changes, completions, reopenings and deletions. Quick Add undoes typing first and can undo saved changes when the field is empty. Undo history lasts until you quit.
+Press **⌘F** in the list or click the magnifying glass to search titles and descriptions, including collapsed completed todos. Use **↑** and **↓** to select a match. Press **Return** or click a result to show it in the list. **Esc** returns to where you were. Press **⌘F** again to replace the search text.
+
+Drag a todo by its title or the six dots on the right. A line shows where it will land. Hold near the top or bottom of the list to scroll, or press **Esc** to cancel. You can also select a todo and press **⌥↑** or **⌥↓** to move it one place. Moves stay within the open or completed section and the order is saved automatically.
+
+Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline changes, completions, reopenings and deletions. Quick Add undoes typing first and can undo saved changes when the field is empty. Undo history lasts until you quit.
 
 ## Keyboard shortcuts
 
 | Key | In the list | In the editor |
 | --- | --- | --- |
 | ⌘N | Open Quick Add | |
+| ⌘F | Find todos | |
 | ↑ / ↓ | Select a todo | Move through text |
+| ⌥↑ / ⌥↓ | Move the selected todo up or down | |
 | Return | Edit the selected todo | Save from the title or deadline, or insert a line break in the description |
 | Space | Mark done or reopen | Type a space |
 | ⇧⌘C | Show or hide completed todos | |
 | ⌘D | Edit the selected deadline | Select the deadline field |
 | Tab / Shift-Tab | | Move between fields |
 | ⌘Return | | Save changes |
-| Esc | | Discard the draft |
+| Esc | Cancel a drag | Discard the draft |
 | ⌘⌫ | Delete the selected todo | Delete text to the start of the line |
 | ⌘Z | Undo the last saved change | Undo text edits |
 

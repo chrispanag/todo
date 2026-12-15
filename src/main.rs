@@ -31,6 +31,9 @@ actions!(
         SetDeadline,
         Previous,
         Next,
+        MoveUp,
+        MoveDown,
+        CancelDrag,
         Retry
     ]
 );
@@ -46,6 +49,9 @@ gpui_kit_assets::icon_assets!(
         CircleAlert,
         ChevronDown,
         ChevronRight,
+        GripVertical,
+        Search,
+        Close,
         Undo2
     ]
 );
@@ -117,9 +123,13 @@ fn setup_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", Close, None),
         KeyBinding::new("cmd-n", NewTodo, list),
+        KeyBinding::new("cmd-f", input::Search, list),
         KeyBinding::new("enter", EditTodo, list),
         KeyBinding::new("up", Previous, list),
         KeyBinding::new("down", Next, list),
+        KeyBinding::new("alt-up", MoveUp, list),
+        KeyBinding::new("alt-down", MoveDown, list),
+        KeyBinding::new("escape", CancelDrag, list),
         KeyBinding::new("space", ToggleDone, list),
         KeyBinding::new("cmd-backspace", DeleteTodo, list),
         KeyBinding::new("cmd-z", input::Undo, list),
@@ -143,10 +153,15 @@ fn setup_shortcuts(cx: &mut App) {
             MenuItem::action("Undo", input::Undo),
             MenuItem::action("Redo", input::Redo),
             MenuItem::separator(),
+            MenuItem::action("Move Todo Up", MoveUp),
+            MenuItem::action("Move Todo Down", MoveDown),
+            MenuItem::separator(),
             MenuItem::action("Cut", input::Cut),
             MenuItem::action("Copy", input::Copy),
             MenuItem::action("Paste", input::Paste),
             MenuItem::action("Select All", input::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find Todos", input::Search),
         ]),
         Menu::new("View").items([MenuItem::action("Toggle Completed", ToggleCompleted)]),
     ]);
@@ -192,6 +207,8 @@ struct Todos {
     list: List,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    dragging: Option<Key>,
+    find: Option<view::Find>,
     draft: Option<Draft>,
     load_error: Option<String>,
     save_error: Option<String>,
@@ -206,6 +223,8 @@ impl Todos {
             list: List::default(),
             focus,
             scroll: ScrollHandle::new(),
+            dragging: None,
+            find: None,
             draft: None,
             load_error: None,
             save_error: None,
@@ -264,7 +283,12 @@ impl Todos {
             .and_then(|changed| changed.then(|| store.load()).transpose())
         {
             Ok(None) => return,
-            Ok(Some(items)) => self.list.refresh(items),
+            Ok(Some(items)) => {
+                self.list.refresh(items);
+                if let Some(find) = &mut self.find {
+                    find.refresh(&self.list, cx);
+                }
+            }
             Err(error) => self.save_error = Some(format!("Couldn’t refresh todos. {error:#}")),
         }
         cx.notify();
@@ -432,12 +456,23 @@ impl Todos {
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
-        let (Some(store), Some(change)) = (&mut self.store, self.list.history.last()) else {
+        let Some(store) = &mut self.store else { return };
+        match store.undo(&mut self.list) {
+            Ok(()) => {
+                self.save_error = None;
+                self.reveal(cx);
+            }
+            Err(error) => self.write_failed(error, cx),
+        }
+    }
+
+    fn move_todo(&mut self, path: Option<Vec<Key>>, cx: &mut Context<Self>) {
+        let (Some(store), Some(path)) = (&mut self.store, path) else {
             return;
         };
-        match store.write(Some(change.key), change.before.as_ref()) {
-            Ok(key) => {
-                self.list.apply_undo(key);
+        match store.reorder(&path) {
+            Ok(inverse) => {
+                self.list.apply_move(inverse, false);
                 self.save_error = None;
                 self.reveal(cx);
             }

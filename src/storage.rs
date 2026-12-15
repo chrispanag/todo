@@ -1,4 +1,4 @@
-use crate::model::{Key, Record, Todo};
+use crate::model::{Key, List, Record, Todo, Undo};
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior, params};
 use std::{
@@ -164,6 +164,62 @@ impl Store {
         };
         tx.commit()?;
         Ok(key)
+    }
+
+    /// Rotate only the affected slots. SQLite allocates positive rowids for
+    /// additions, so slot zero can hold the source while its neighbors shift.
+    pub fn reorder(&mut self, path: &[Key]) -> Result<Vec<Key>> {
+        ensure!(path.len() >= 2, "A move needs two different rows.");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let source = path[0];
+        let conflict = "The list changed elsewhere. Try moving the todo again.";
+        let reserved = tx.execute(
+            "UPDATE todos SET position=0 WHERE id=?1 AND position=?2 AND revision=?3 AND deleted=0",
+            params![source.id, source.position, source.revision],
+        )?;
+        ensure!(reserved == 1, conflict);
+        let mut slot = source.position;
+        let mut inverse = Vec::with_capacity(path.len());
+        {
+            let mut shift = tx.prepare(
+                "UPDATE todos SET position=?1, revision=revision+1
+                 WHERE id=?2 AND position=?3 AND revision=?4 AND deleted=0",
+            )?;
+            let parked = Key {
+                position: 0,
+                ..source
+            };
+            for &key in path[1..].iter().chain([&parked]) {
+                let changed = shift.execute(params![slot, key.id, key.position, key.revision])?;
+                ensure!(changed == 1, conflict);
+                inverse.push(Key {
+                    position: slot,
+                    revision: key.revision + 1,
+                    ..key
+                });
+                slot = key.position;
+            }
+        }
+        tx.commit()?;
+        inverse.reverse();
+        Ok(inverse)
+    }
+
+    pub fn undo(&mut self, list: &mut List) -> Result<()> {
+        match list.history.last() {
+            Some(Undo::Write { key, before, .. }) => {
+                let saved = self.write(Some(*key), before.as_ref())?;
+                list.apply_undo(saved);
+            }
+            Some(Undo::Move(path)) => {
+                let inverse = self.reorder(path)?;
+                list.apply_move(inverse, true);
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     pub fn export(&mut self, mut writer: impl Write) -> Result<()> {

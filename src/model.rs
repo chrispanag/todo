@@ -1,7 +1,11 @@
 mod deadline_input;
+mod search;
+
+pub use search::SearchResults;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -98,7 +102,7 @@ impl Deadline {
     }
 }
 
-/// Position is local insertion order. Identity and optimistic writes use the UUID.
+/// Position is a reusable ordering slot. Identity always follows the UUID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
     pub id: Uuid,
@@ -113,10 +117,22 @@ pub struct Record {
 }
 
 #[derive(Debug)]
-pub struct Undo {
-    pub key: Key,
-    pub before: Option<Todo>,
-    previous_selection: Option<Uuid>,
+pub enum Undo {
+    Write {
+        key: Key,
+        before: Option<Todo>,
+        previous_selection: Option<Uuid>,
+    },
+    Move(Vec<Key>),
+}
+
+impl Undo {
+    fn keys_mut(&mut self) -> &mut [Key] {
+        match self {
+            Self::Write { key, .. } => std::slice::from_mut(key),
+            Self::Move(path) => path,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -140,22 +156,40 @@ impl List {
         self.items.iter().position(|item| item.key.id == id)
     }
 
-    fn selected_id(&self) -> Option<Uuid> {
+    pub fn selected_id(&self) -> Option<Uuid> {
         self.selected.map(|i| self.items[i].key.id)
     }
 
     pub fn refresh(&mut self, items: Vec<Record>) {
         let selection = self.selected_id();
-        // Keep undo for unrelated todos. Never rebase local undo over a remote edit.
-        let at = |rows: &[Record], position| {
-            rows.binary_search_by_key(&position, |r| r.key.position)
-                .ok()
-                .map(|i| rows[i].key)
+        // Check by identity since a slot may now belong to a different todo.
+        let by_id = |rows: &[Record]| {
+            rows.iter()
+                .map(|r| (r.key.id, r.key))
+                .collect::<HashMap<_, _>>()
         };
-        self.history.retain(|entry| {
-            let position = entry.key.position;
-            at(&self.items, position) == at(&items, position)
+        let previous = by_id(&self.items);
+        let current = by_id(&items);
+        let changed = |key: &Key| previous.get(&key.id) != current.get(&key.id);
+        // If a move can no longer be undone, older moves that depend on the
+        // same slots cannot be replayed safely. Unrelated text edits still can.
+        let mut blocked = HashSet::new();
+        self.history.reverse();
+        self.history.retain(|entry| match entry {
+            Undo::Write { key, .. } => !changed(key),
+            Undo::Move(path) => {
+                if path
+                    .iter()
+                    .any(|key| changed(key) || blocked.contains(&key.id))
+                {
+                    blocked.extend(path.iter().map(|key| key.id));
+                    false
+                } else {
+                    true
+                }
+            }
         });
+        self.history.reverse();
         self.items = items;
         self.selected = selection
             .and_then(|id| self.index(id))
@@ -170,10 +204,14 @@ impl List {
 
     /// Only visible rows participate in keyboard navigation and scrolling.
     pub fn order(&self) -> Vec<usize> {
+        self.ordered_indices(self.completed_expanded).collect()
+    }
+
+    fn ordered_indices(&self, include_completed: bool) -> impl Iterator<Item = usize> + '_ {
         let indices = 0..self.items.len();
         let open = indices.clone().filter(|&i| !self.items[i].todo.done);
-        let completed = indices.filter(|&i| self.completed_expanded && self.items[i].todo.done);
-        open.chain(completed).collect()
+        let completed = indices.filter(move |&i| include_completed && self.items[i].todo.done);
+        open.chain(completed)
     }
 
     pub fn toggle_completed(&mut self) {
@@ -195,6 +233,59 @@ impl List {
             self.selected = Some(order[next]);
         } else {
             self.selected = order.first().copied();
+        }
+    }
+
+    /// Ordered from the dragged row through the slot it will occupy. Rows in
+    /// the other section (even if interleaved on disk) keep their slots.
+    pub fn move_path(&self, from: usize, to: usize) -> Option<Vec<Key>> {
+        let done = self.items.get(from)?.todo.done;
+        if from == to || self.items.get(to)?.todo.done != done || (done && !self.completed_expanded)
+        {
+            return None;
+        }
+        let mut path: Vec<_> = self.items[from.min(to)..=from.max(to)]
+            .iter()
+            .filter(|r| r.todo.done == done)
+            .map(|r| r.key)
+            .collect();
+        if from > to {
+            path.reverse();
+        }
+        Some(path)
+    }
+
+    pub fn step_path(&self, offset: isize) -> Option<Vec<Key>> {
+        let from = self.selected?;
+        let order = self.order();
+        let row = order.iter().position(|&i| i == from)?;
+        self.move_path(from, *order.get(row.checked_add_signed(offset)?)?)
+    }
+
+    /// The store returns the affected rows in the order needed to reverse the move.
+    pub fn apply_move(&mut self, inverse: Vec<Key>, undo: bool) {
+        let moved = inverse[0].id;
+        if undo {
+            self.history.pop();
+        }
+        let updated: HashMap<_, _> = inverse.iter().map(|&key| (key.id, key)).collect();
+        for item in &mut self.items {
+            if let Some(&key) = updated.get(&item.key.id) {
+                item.key = key;
+            }
+        }
+        self.items.sort_by_key(|r| r.key.position);
+        self.selected = self.index(moved);
+        if self.selected.is_some_and(|i| self.items[i].todo.done) {
+            self.completed_expanded = true;
+        }
+        for key in self.history.iter_mut().flat_map(Undo::keys_mut) {
+            if let Some(&new) = updated.get(&key.id) {
+                *key = new;
+            }
+        }
+        if !undo {
+            self.history.push(Undo::Move(inverse));
         }
     }
 
@@ -220,7 +311,7 @@ impl List {
             self.selected = order.get(pos).or(order.last()).copied();
             Some(old.todo)
         };
-        self.history.push(Undo {
+        self.history.push(Undo::Write {
             key,
             before,
             previous_selection,
@@ -244,18 +335,30 @@ impl List {
     }
 
     pub fn apply_undo(&mut self, key: Key) {
-        let change = self.history.pop().unwrap();
-        debug_assert_eq!(change.key.id, key.id);
-        self.selected = if let Some(todo) = change.before {
+        let Some(Undo::Write {
+            key: expected,
+            before,
+            previous_selection,
+        }) = self.history.pop()
+        else {
+            unreachable!("expected a saved todo change")
+        };
+        debug_assert_eq!(expected.id, key.id);
+        self.selected = if let Some(todo) = before {
             Some(self.put(Record { key, todo }).0)
         } else {
             self.items.remove(self.index(key.id).unwrap());
-            change.previous_selection.and_then(|id| self.index(id))
+            previous_selection.and_then(|id| self.index(id))
         };
         // Undo is itself a new revision. Earlier local actions on this todo
         // now expect that revision, even if other todos were edited in between.
-        if let Some(previous) = self.history.iter_mut().rev().find(|u| u.key.id == key.id) {
-            previous.key = key;
+        for previous in self
+            .history
+            .iter_mut()
+            .flat_map(Undo::keys_mut)
+            .filter(|k| k.id == key.id)
+        {
+            *previous = key;
         }
         if self.selected.is_some_and(|i| self.items[i].todo.done) {
             self.completed_expanded = true;
@@ -534,7 +637,10 @@ mod tests {
     }
 
     fn undo(list: &mut List) {
-        list.apply_undo(next(list.history.last().unwrap().key));
+        let Some(Undo::Write { key, .. }) = list.history.last() else {
+            panic!()
+        };
+        list.apply_undo(next(*key));
     }
 
     #[test]
@@ -560,6 +666,97 @@ mod tests {
             title: title.into(),
             ..Todo::default()
         }
+    }
+
+    #[test]
+    fn search_matches_literal_text_in_titles_and_multiline_notes() {
+        let list = sample(vec![
+            todo("Buy CAFÉ [2]"),
+            Todo {
+                description: "🚲 First stop\nMeet at Café [2] after lunch".into(),
+                ..todo("Trip")
+            },
+            todo("Café 2"),
+        ]);
+        let results = SearchResults::new(&list, "  café [2] ", None);
+        assert_eq!(results.hits.len(), 2);
+        let first = &results.hits[0];
+        let second = &results.hits[1];
+        assert_eq!(
+            &list.items[first.index].todo.title[first.title.clone().unwrap()],
+            "CAFÉ [2]"
+        );
+        assert_eq!(
+            &list.items[second.index].todo.description[second.description.clone().unwrap()],
+            "Café [2]"
+        );
+        assert!(second.title.is_none());
+    }
+
+    #[test]
+    fn search_includes_collapsed_todos_but_only_reveals_the_chosen_one() {
+        let mut list = sample(vec![
+            todo("Repeat"),
+            todo("Other"),
+            todo("Repeat"),
+            todo("Repeat"),
+        ]);
+        toggle(&mut list, 0);
+        let mut results = SearchResults::new(&list, "repeat", None);
+        assert_eq!(
+            results.hits.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            [2, 3, 0]
+        );
+        results.step(-1);
+        assert_eq!(results.selected_id(), Some(list.items[2].key.id));
+        results.step(1);
+        assert_eq!(results.selected_id(), Some(list.items[3].key.id));
+        results.step(2);
+        assert_eq!(list.selected, Some(1));
+        assert!(!list.completed_expanded);
+        list.select_result(results.selected_id().unwrap());
+        assert_eq!(list.selected, Some(0));
+        assert!(list.completed_expanded);
+        assert_eq!(list.history.len(), 1);
+    }
+
+    #[test]
+    fn search_keeps_selection_by_identity_during_refresh_and_handles_empty_results() {
+        let mut list = sample(vec![todo("one"), todo("two"), todo("three")]);
+        let mut all = SearchResults::new(&list, "  ", None);
+        assert_eq!(all.hits.len(), 3);
+        all.step(1);
+        let two = all.selected_id();
+        list.refresh(list.items[1..].to_vec());
+        let refreshed = SearchResults::new(&list, "", two);
+        assert_eq!(refreshed.selected_id(), two);
+        assert_eq!(refreshed.selected, 0);
+        let mut empty = SearchResults::new(&list, "one", two);
+        empty.step(1);
+        assert!(empty.selected_id().is_none());
+    }
+
+    #[test]
+    fn movement_follows_visible_neighbors_and_stops_at_section_boundaries() {
+        let mut list = sample(vec![todo("a"), todo("b"), todo("c"), todo("d")]);
+        assert!(list.step_path(-1).is_none());
+        assert!(list.move_path(0, 0).is_none());
+        toggle(&mut list, 1);
+        toggle(&mut list, 3);
+        list.selected = Some(0);
+        let keys: Vec<_> = list.items.iter().map(|r| r.key).collect();
+        assert_eq!(list.step_path(1).unwrap(), [keys[0], keys[2]]);
+        assert!(list.move_path(1, 3).is_none());
+        list.toggle_completed();
+        list.step(1);
+        assert!(list.step_path(1).is_none());
+        assert!(list.move_path(2, 1).is_none());
+        list.step(1);
+        assert!(list.step_path(-1).is_none());
+        assert_eq!(list.step_path(1).unwrap(), [keys[1], keys[3]]);
+        list.step(1);
+        assert_eq!(list.step_path(-1).unwrap(), [keys[3], keys[1]]);
+        assert!(list.step_path(1).is_none());
     }
 
     #[test]

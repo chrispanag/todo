@@ -1,3 +1,8 @@
+mod find;
+mod reorder;
+
+pub(crate) use find::Find;
+
 use super::*;
 use gpui::{
     ClickEvent, Div, FontWeight, MouseButton, Rgba, Role, Stateful, Toggled, WindowControlArea,
@@ -106,8 +111,16 @@ fn bar(c: Colors) -> Div {
         .border_color(c.rule)
 }
 
+struct Rows {
+    now: chrono::NaiveDateTime,
+    narrow: bool,
+    busy: bool,
+    open: usize,
+    target: Option<usize>,
+}
+
 impl Todos {
-    fn list_view(&self, window: &Window, cx: &mut Context<Self>, c: Colors) -> Div {
+    fn list_view(&self, window: &mut Window, cx: &mut Context<Self>, c: Colors) -> Div {
         let quick = self.draft.as_ref();
         let entering = quick.is_some_and(|draft| draft.has_title(cx));
         let order = self.list.order();
@@ -124,9 +137,20 @@ impl Todos {
             .pb(px(10.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll);
-        let now = Local::now().naive_local();
+        let layout = Rows {
+            now: Local::now().naive_local(),
+            narrow,
+            busy: entering,
+            open,
+            target: self.drag_target(window, cx),
+        };
+        if quick.is_none() {
+            rows = rows.on_drop(cx.listener(|this, key: &Key, window, cx| {
+                this.drop_todo(*key, window, cx);
+            }));
+        }
         for &i in &order[..open] {
-            rows = rows.child(self.task_row(i, now, narrow, entering, c, cx));
+            rows = rows.child(self.task_row(i, &layout, c, cx));
         }
         if let Some(draft) = quick {
             rows = rows.child(self.quick_add(draft, entering, c, cx));
@@ -173,7 +197,7 @@ impl Todos {
             );
         }
         for &i in &order[open..] {
-            rows = rows.child(self.task_row(i, now, narrow, entering, c, cx));
+            rows = rows.child(self.task_row(i, &layout, c, cx));
         }
         let content = column().flex_1().min_h_0().when(!entering, |s| {
             s.on_action(cx.listener(|this, _: &input::Undo, _, cx| this.undo(cx)))
@@ -197,6 +221,9 @@ impl Todos {
             content
                 .key_context("TodoList")
                 .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &input::Search, window, cx| {
+                    this.open_find(window, cx);
+                }))
                 .on_action(
                     cx.listener(|this, _: &NewTodo, window, cx| this.edit(None, false, window, cx)),
                 )
@@ -210,6 +237,16 @@ impl Todos {
                 .on_action(cx.listener(|this, _: &Next, _, cx| {
                     this.list.step(1);
                     this.reveal(cx)
+                }))
+                .on_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    this.move_todo(this.list.step_path(-1), cx);
+                }))
+                .on_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    this.move_todo(this.list.step_path(1), cx);
+                }))
+                .on_action(cx.listener(|this, _: &CancelDrag, window, cx| {
+                    this.dragging = None;
+                    cx.stop_active_drag(window);
                 }))
                 .on_action(cx.listener(|this, _: &ToggleDone, _, cx| {
                     if let Some(i) = this.list.selected {
@@ -248,17 +285,22 @@ impl Todos {
                 )
                 .when(quick.is_none(), |s| {
                     s.child(
-                        primary("new")
-                            .aria_label("New todo")
-                            .aria_keyshortcuts("Meta+N")
-                            .child(icon(IconName::Plus, 15., rgb(0xffffff)))
-                            .child("New todo")
-                            .when(!narrow, |s| {
-                                s.child(div().text_size(px(11.)).opacity(0.8).child("⌘N"))
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.edit(None, false, window, cx)
-                            })),
+                        row()
+                            .gap(px(8.))
+                            .child(self.find_button(narrow, c, cx))
+                            .child(
+                                primary("new")
+                                    .aria_label("New todo")
+                                    .aria_keyshortcuts("Meta+N")
+                                    .child(icon(IconName::Plus, 15., rgb(0xffffff)))
+                                    .child("New todo")
+                                    .when(!narrow, |s| {
+                                        s.child(div().text_size(px(11.)).opacity(0.8).child("⌘N"))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.edit(None, false, window, cx)
+                                    })),
+                            ),
                     )
                 }),
         );
@@ -406,19 +448,19 @@ impl Todos {
             )
     }
 
-    fn task_row(
-        &self,
-        i: usize,
-        now: chrono::NaiveDateTime,
-        narrow: bool,
-        busy: bool,
-        c: Colors,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn task_row(&self, i: usize, layout: &Rows, c: Colors, cx: &mut Context<Self>) -> Div {
         let item = &self.list.items[i].todo;
-        let id = self.list.items[i].key.id;
+        let task_key = self.list.items[i].key;
+        let id = task_key.id;
         let active = self.draft.is_none() && Some(i) == self.list.selected;
         let done = item.done;
+        let busy = layout.busy;
+        let can_move = self.draft.is_none()
+            && (if done {
+                self.list.items.len() - layout.open
+            } else {
+                layout.open
+            }) > 1;
         let circle = row()
             .size(px(18.))
             .rounded_full()
@@ -429,7 +471,7 @@ impl Todos {
                 s.bg(c.tint).child(icon(IconName::Check, 13., c.paper))
             });
         let check = row()
-            .id(("check", i))
+            .id((gpui::ElementId::from(id), "check"))
             .role(Role::CheckBox)
             .aria_label(format!("{} completed", item.title))
             .aria_toggled(if done { Toggled::True } else { Toggled::False })
@@ -457,7 +499,7 @@ impl Todos {
             .when(active, |s| s.line_clamp(2).text_ellipsis())
             .when(done, |s| s.line_through().text_color(c.quiet))
             .child(item.title.clone());
-        let deadline = item.deadline.filter(|_| !done).map(|d| d.label(now));
+        let deadline = item.deadline.filter(|_| !done).map(|d| d.label(layout.now));
         let mut due = deadline.as_ref().map(|(urgency, text)| {
             div()
                 .flex_none()
@@ -477,7 +519,16 @@ impl Todos {
                     .w_full()
                     .gap(px(10.))
                     .child(title)
-                    .when(!narrow, |s| s.children(due.take())),
+                    .when(!layout.narrow, |s| s.children(due.take()))
+                    .when(can_move, |s| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .opacity(if active { 1. } else { 0. })
+                                .group_hover("todo-row", |s| s.opacity(1.))
+                                .child(icon(IconName::GripVertical, 15., c.quiet)),
+                        )
+                    }),
             )
             .when(active && !item.description.is_empty(), |s| {
                 s.child(
@@ -490,8 +541,8 @@ impl Todos {
                         .child(item.description.clone()),
                 )
             })
-            .when(narrow, |s| s.children(due))
-            .id(("task", i))
+            .when(layout.narrow, |s| s.children(due))
+            .id(id)
             .role(Role::ListItem)
             .aria_label(item.title.clone())
             .aria_selected(active)
@@ -500,19 +551,21 @@ impl Todos {
             .when(active && !item.description.is_empty(), |s| {
                 s.aria_description(item.description.clone())
             })
+            .when(can_move, |s| self.draggable(s, task_key, cx))
             .when(!busy, |s| {
-                s.cursor_pointer().on_click(cx.listener(
-                    move |this, event: &ClickEvent, window, cx| {
+                s.when(!can_move, |s| s.cursor_pointer())
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         let Some(i) = this.list.index(id) else { return };
                         this.list.selected = Some(i);
                         this.close_editor(window, cx);
                         if event.click_count() >= 2 {
                             this.edit(Some(i), false, window, cx);
                         }
-                    },
-                ))
+                    }))
             });
         div()
+            .relative()
+            .group("todo-row")
             .flex()
             .flex_none()
             .rounded(px(10.))
@@ -522,6 +575,23 @@ impl Todos {
             .when(!active && !busy, |s| s.hover(|style| style.bg(c.wash)))
             .child(check)
             .child(details)
+            .when(self.dragging == Some(task_key), |s| s.opacity(0.4))
+            .when(layout.target == Some(i), |s| {
+                let below = self
+                    .dragging
+                    .is_some_and(|key| key.position < task_key.position);
+                s.child(
+                    div()
+                        .absolute()
+                        .left(px(4.))
+                        .right(px(4.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(c.tint)
+                        .when(below, |s| s.bottom_0())
+                        .when(!below, |s| s.top_0()),
+                )
+            })
     }
 
     fn undo_button(&self, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -796,6 +866,9 @@ impl Todos {
 
 impl Render for Todos {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() {
+            self.dragging = None;
+        }
         let c = Colors::new(cx);
         let titlebar = div()
             .flex_none()
@@ -842,6 +915,9 @@ impl Render for Todos {
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
             );
+        }
+        if let Some(find) = &self.find {
+            return root.child(self.find_view(find, c, cx));
         }
         root = root.on_action(cx.listener(|this, _: &SetDeadline, window, cx| {
             if this.draft.is_some() {
