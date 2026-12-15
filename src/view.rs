@@ -1,7 +1,9 @@
 mod find;
+mod motion;
 mod reorder;
 
 pub(crate) use find::Find;
+pub(crate) use motion::Motion;
 
 use super::*;
 use gpui::{
@@ -149,16 +151,27 @@ impl Todos {
                 this.drop_todo(*key, window, cx);
             }));
         }
-        for &i in &order[..open] {
-            rows = rows.child(self.task_row(i, &layout, c, cx));
+        for i in self.motion.open_rows(&self.list) {
+            rows = rows.child(self.task_row(i, &layout, true, c, cx));
         }
         if let Some(draft) = quick {
-            rows = rows.child(self.quick_add(draft, entering, c, cx));
+            let mut field = self.quick_add(draft, entering, c, cx);
+            if !entering
+                && let Some(t) = self.list.selected_id().and_then(|id| self.motion.added(id))
+                && t < 0.65
+            {
+                self.scroll.scroll_to_item(open + self.motion.extra_rows());
+                field = motion::next_field(field, t);
+            }
+            rows = rows.child(motion::entering(field, "quick-entry"));
         } else if open == 0 && completed > 0 && !self.list.completed_expanded {
+            let ready = self.motion.caught_up();
             rows = rows.child(
                 row()
+                    .flex_none()
+                    .opacity(ready)
+                    .h(px(93. * ready))
                     .justify_center()
-                    .py(px(36.))
                     .gap(px(8.))
                     .text_color(c.quiet)
                     .text_size(px(14.))
@@ -197,7 +210,19 @@ impl Todos {
             );
         }
         for &i in &order[open..] {
-            rows = rows.child(self.task_row(i, &layout, c, cx));
+            let mut task = self.task_row(i, &layout, false, c, cx);
+            if let Some(check) = self.motion.check(self.list.items[i].key.id)
+                && self.list.selected != Some(i)
+            {
+                let t = check.collapse();
+                task = column()
+                    .flex_none()
+                    .overflow_hidden()
+                    .h(px(46. * t))
+                    .opacity(t)
+                    .child(task);
+            }
+            rows = rows.child(self.motion.completed(task));
         }
         let content = column().flex_1().min_h_0().when(!entering, |s| {
             s.on_action(cx.listener(|this, _: &input::Undo, _, cx| this.undo(cx)))
@@ -448,47 +473,35 @@ impl Todos {
             )
     }
 
-    fn task_row(&self, i: usize, layout: &Rows, c: Colors, cx: &mut Context<Self>) -> Div {
+    fn task_row(
+        &self,
+        i: usize,
+        layout: &Rows,
+        open_section: bool,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let item = &self.list.items[i].todo;
         let task_key = self.list.items[i].key;
         let id = task_key.id;
-        let active = self.draft.is_none() && Some(i) == self.list.selected;
-        let done = item.done;
+        let finishing = if open_section && item.done {
+            self.motion.check(id)
+        } else {
+            None
+        };
+        let added = self.motion.added(id);
+        let active = finishing.map_or(
+            self.draft.is_none() && Some(i) == self.list.selected,
+            |check| check.selected,
+        );
+        let done = !open_section;
         let busy = layout.busy;
         let can_move = self.draft.is_none()
             && (if done {
                 self.list.items.len() - layout.open
             } else {
-                layout.open
+                layout.open + usize::from(finishing.is_some())
             }) > 1;
-        let circle = row()
-            .size(px(18.))
-            .rounded_full()
-            .justify_center()
-            .border(px(1.5))
-            .border_color(if active || done { c.tint } else { c.quiet })
-            .when(done, |s| {
-                s.bg(c.tint).child(icon(IconName::Check, 13., c.paper))
-            });
-        let check = row()
-            .id((gpui::ElementId::from(id), "check"))
-            .role(Role::CheckBox)
-            .aria_label(format!("{} completed", item.title))
-            .aria_toggled(if done { Toggled::True } else { Toggled::False })
-            .w(px(42.))
-            .h(px(44.))
-            .flex_none()
-            .justify_center()
-            .child(circle)
-            .when(!busy, |s| {
-                s.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(i) = this.list.index(id) {
-                            this.close_editor(window, cx);
-                            this.toggle(i, cx);
-                        }
-                    }))
-            });
         let title = div()
             .text_size(px(15.))
             .line_height(px(21.))
@@ -497,8 +510,12 @@ impl Todos {
             .min_w_0()
             .when(!active, |s| s.truncate())
             .when(active, |s| s.line_clamp(2).text_ellipsis())
-            .when(done, |s| s.line_through().text_color(c.quiet))
-            .child(item.title.clone());
+            .when(done, |s| s.line_through().text_color(c.quiet));
+        let title = if let Some(check) = finishing {
+            check.title(title, &item.title, c)
+        } else {
+            title.child(item.title.clone())
+        };
         let deadline = item.deadline.filter(|_| !done).map(|d| d.label(layout.now));
         let mut due = deadline.as_ref().map(|(urgency, text)| {
             div()
@@ -524,7 +541,11 @@ impl Todos {
                         s.child(
                             div()
                                 .flex_none()
-                                .opacity(if active { 1. } else { 0. })
+                                .opacity(if active && finishing.is_none() {
+                                    1.
+                                } else {
+                                    0.
+                                })
                                 .group_hover("todo-row", |s| s.opacity(1.))
                                 .child(icon(IconName::GripVertical, 15., c.quiet)),
                         )
@@ -541,7 +562,56 @@ impl Todos {
                         .child(item.description.clone()),
                 )
             })
-            .when(layout.narrow, |s| s.children(due))
+            .when(layout.narrow, |s| s.children(due));
+        if let Some(check) = finishing {
+            let body = div()
+                .group("todo-row")
+                .flex()
+                .child(
+                    row()
+                        .flex_none()
+                        .w(px(42.))
+                        .h(px(44.))
+                        .child(check.circle(c)),
+                )
+                .child(details);
+            return check.row(body, c);
+        }
+        let circle = row()
+            .size(px(18.))
+            .when_some(added, |s, t| s.size(px(18. + motion::pop(t))))
+            .rounded_full()
+            .justify_center()
+            .border(px(1.5))
+            .border_color(if active || done {
+                c.tint
+            } else {
+                c.quiet.blend(c.tint.alpha(1. - added.unwrap_or(1.)))
+            })
+            .when(done, |s| {
+                s.bg(c.tint).child(icon(IconName::Check, 13., c.paper))
+            });
+        let check = row()
+            .id((gpui::ElementId::from(id), "check"))
+            .role(Role::CheckBox)
+            .aria_label(format!("{} completed", item.title))
+            .aria_toggled(if done { Toggled::True } else { Toggled::False })
+            .w(px(42.))
+            .h(px(44.))
+            .flex_none()
+            .justify_center()
+            .child(circle)
+            .when_some(added, |s, t| s.child(motion::ripple(t, c)))
+            .when(!busy, |s| {
+                s.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(i) = this.list.index(id) {
+                            this.close_editor(window, cx);
+                            this.toggle(i, cx);
+                        }
+                    }))
+            });
+        let details = details
             .id(id)
             .role(Role::ListItem)
             .aria_label(item.title.clone())
@@ -570,7 +640,14 @@ impl Todos {
             .flex_none()
             .rounded(px(10.))
             .mb(px(1.))
-            .when(active, |s| s.bg(c.selected))
+            .map(|s| self.motion.highlight(id, s, c))
+            .when_some(added, |s, t| {
+                let base = if active { c.selected } else { c.paper };
+                s.bg(base.blend(c.tint.alpha(0.11 * (1. - t).powi(2))))
+                    .top(px(
+                        4. * (1. - gpui_component::animation::ease_out_cubic(t * 1.6))
+                    ))
+            })
             .when(busy, |s| s.opacity(0.55))
             .when(!active && !busy, |s| s.hover(|style| style.bg(c.wash)))
             .child(check)
@@ -869,6 +946,14 @@ impl Render for Todos {
         if !cx.has_active_drag() {
             self.dragging = None;
         }
+        let selection = if let Some(find) = &self.find {
+            find.results.selected_id()
+        } else if self.draft.is_none() {
+            self.list.selected_id()
+        } else {
+            None
+        };
+        self.motion.frame(selection, window, cx);
         let c = Colors::new(cx);
         let titlebar = div()
             .flex_none()
@@ -917,7 +1002,7 @@ impl Render for Todos {
             );
         }
         if let Some(find) = &self.find {
-            return root.child(self.find_view(find, c, cx));
+            return root.child(motion::entering(self.find_view(find, c, cx), "find-entry"));
         }
         root = root.on_action(cx.listener(|this, _: &SetDeadline, window, cx| {
             if this.draft.is_some() {
@@ -943,14 +1028,18 @@ impl Render for Todos {
                     .child(error.to_owned()),
             );
         }
-        root.child(
-            if let Some(draft) = &self.draft
-                && !draft.quick
-            {
-                self.editor_view(draft, window, cx, c)
-            } else {
-                self.list_view(window, cx, c)
-            },
-        )
+        if let Some(draft) = &self.draft
+            && !draft.quick
+        {
+            root.child(motion::entering(
+                self.editor_view(draft, window, cx, c),
+                "editor-entry",
+            ))
+        } else {
+            root.child(motion::entering(
+                self.list_view(window, cx, c),
+                "list-entry",
+            ))
+        }
     }
 }

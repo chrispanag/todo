@@ -207,6 +207,7 @@ struct Todos {
     list: List,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    motion: view::Motion,
     dragging: Option<Key>,
     find: Option<view::Find>,
     draft: Option<Draft>,
@@ -223,6 +224,7 @@ impl Todos {
             list: List::default(),
             focus,
             scroll: ScrollHandle::new(),
+            motion: view::Motion::new(cx.background_executor().now()),
             dragging: None,
             find: None,
             draft: None,
@@ -284,6 +286,7 @@ impl Todos {
         {
             Ok(None) => return,
             Ok(Some(items)) => {
+                self.motion.settle();
                 self.list.refresh(items);
                 if let Some(find) = &mut self.find {
                     find.refresh(&self.list, cx);
@@ -437,6 +440,8 @@ impl Todos {
         };
         match store.write(expected, value.as_ref()) {
             Ok(key) => {
+                self.motion
+                    .written(&self.list, &self.scroll, key, value.as_ref(), cx);
                 self.list.apply(key, value);
                 self.save_error = None;
                 self.reveal(cx);
@@ -459,6 +464,7 @@ impl Todos {
         let Some(store) = &mut self.store else { return };
         match store.undo(&mut self.list) {
             Ok(()) => {
+                self.motion.settle();
                 self.save_error = None;
                 self.reveal(cx);
             }
@@ -472,6 +478,7 @@ impl Todos {
         };
         match store.reorder(&path) {
             Ok(inverse) => {
+                self.motion.settle();
                 self.list.apply_move(inverse, false);
                 self.save_error = None;
                 self.reveal(cx);
@@ -494,10 +501,12 @@ impl Todos {
     }
 
     fn toggle_completed(&mut self, cx: &mut Context<Self>) {
+        self.motion.settle();
         self.list.toggle_completed();
         // The user may have scrolled far from the selection to reach the heading.
         // Show the first completed row without jumping back to the selected task.
         if self.list.completed_expanded {
+            self.motion.expand(cx);
             let heading = self.list.open_count() + usize::from(self.draft.is_some());
             self.scroll.scroll_to_item(heading + 1);
         }
@@ -506,12 +515,21 @@ impl Todos {
 
     fn reveal(&self, cx: &mut Context<Self>) {
         if self.draft.as_ref().is_some_and(|draft| draft.quick) {
-            self.scroll.scroll_to_item(self.list.open_count());
-        } else if let Some(i) = self.list.selected {
-            let pos = self.list.order().iter().position(|&id| id == i).unwrap();
-            // Completed tasks have a section heading in the scrollable children.
             self.scroll
-                .scroll_to_item(pos + usize::from(self.list.items[i].todo.done));
+                .scroll_to_item(self.list.open_count() + self.motion.extra_rows());
+        } else if let Some(i) = self.list.selected {
+            let pos = if self.list.items[i].todo.done {
+                // Completed tasks follow the open rows and the heading.
+                self.list.order().iter().position(|&id| id == i).unwrap()
+                    + self.motion.extra_rows()
+                    + 1
+            } else {
+                self.motion
+                    .open_rows(&self.list)
+                    .position(|id| id == i)
+                    .unwrap()
+            };
+            self.scroll.scroll_to_item(pos);
         }
         cx.notify();
     }

@@ -7,7 +7,7 @@ use uuid::Uuid;
 pub(crate) struct Find {
     field: Entity<InputState>,
     scroll: ScrollHandle,
-    results: SearchResults,
+    pub(super) results: SearchResults,
 }
 
 impl Find {
@@ -45,6 +45,7 @@ impl Todos {
         if self.dragging.take().is_some() {
             cx.stop_active_drag(window);
         }
+        self.motion.settle();
         let find = self.find.get_or_insert_with(|| {
             let field = cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Search titles and descriptions")
@@ -186,7 +187,8 @@ impl Todos {
                         s.aria_description(todo.description.clone())
                     })
                     .aria_selected(active)
-                    .when(active, |s| s.aria_active_descendant().bg(c.selected))
+                    .when(active, |s| s.aria_active_descendant())
+                    .map(|s| self.motion.highlight(id, s, c))
                     .when(!active, |s| s.hover(|s| s.bg(c.wash)))
                     .cursor_pointer()
                     .flex_none()
