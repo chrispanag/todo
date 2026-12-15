@@ -1,8 +1,6 @@
 #[cfg(not(target_os = "macos"))]
-compile_error!("Todos only supports macOS");
+compile_error!("The desktop executable requires macOS. For iOS, build ios/Todos.xcodeproj.");
 
-mod model;
-mod storage;
 mod view;
 
 use chrono::{Local, Timelike};
@@ -14,9 +12,11 @@ use gpui_component::{
     Root, Theme,
     input::{self, InputEvent, InputState, TextareaState},
 };
-use model::{Deadline, Key, List, Record, Todo};
 use std::time::Duration;
-use storage::Store;
+use todolist::{
+    model::{self, Deadline, Key, List, Record, Todo},
+    storage::Store,
+};
 
 actions!(
     todos,

@@ -22,7 +22,7 @@ pub enum Deadline {
     At(NaiveDateTime),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub enum Urgency {
     Overdue,
     Today,

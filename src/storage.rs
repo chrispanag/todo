@@ -31,7 +31,7 @@ impl Store {
         Self::open(&data_dir())
     }
 
-    fn open(folder: &Path) -> Result<Self> {
+    pub(crate) fn open(folder: &Path) -> Result<Self> {
         fs::create_dir_all(folder)?;
         let path = folder.join("todos.sqlite3");
         // SQLite derives WAL and shared-memory permissions from the database.

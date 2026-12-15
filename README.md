@@ -1,6 +1,29 @@
-# Todos for macOS
+# Todos for macOS and iOS
 
-Todos is a small Rust app built with GPUI. Press **⌘N** or click **New todo** to start Quick Add. Type a title and press **Return**. The field stays ready for the next todo. Press **Return** on an empty field or **Esc** to finish. **⌘Return** adds one todo and closes Quick Add.
+Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each installation keeps its own list. There is no automatic transfer or sync between devices.
+
+## iPhone and iPad
+
+Tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry. **Details** keeps your title and lets you add a description and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
+
+Tap a circle to complete or reopen a todo. Tap the title to edit it, or swipe left to delete. Tap **Completed** to reveal finished todos. Search includes their titles and descriptions even when collapsed. Use the up/down arrows to show drag handles for reordering within each section. The curved arrow undoes saved changes until the app quits.
+
+### Build for iOS
+
+Use an Apple silicon Mac, Xcode 16 or newer with an iOS simulator runtime, and a recent stable Rust toolchain installed with rustup. The deployment target is iOS/iPadOS 17. From the repository root, run
+
+```sh
+rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+open ios/Todos.xcodeproj
+```
+
+Select the **Todos** scheme, pick an iPhone or iPad simulator, and press **⌘R**. Xcode runs [build-rust.sh](ios/build-rust.sh) to compile the Rust library with Cargo. For a physical device, choose your development team under **Signing & Capabilities** and set a unique bundle identifier if needed.
+
+The iOS database lives in the app container under `Library/Application Support/Todos/todos.sqlite3`. Run `./ios/test-store.sh` to check the Swift/Rust interface on the Mac. Use **⌘U** in Xcode for the simulator UI tests. Both use temporary databases.
+
+## Mac
+
+Press **⌘N** or click **New todo** to start Quick Add. Type a title and press **Return**. The field stays ready for the next todo. Press **Return** on an empty field or **Esc** to finish. **⌘Return** adds one todo and closes Quick Add.
 
 For more detail, click **Details** or press **Tab** to add a description, or press **⌘D** to set a deadline. Your title carries over. Select a saved todo to see its description. Double-click it or press **Return** to edit it.
 
@@ -12,7 +35,7 @@ Drag a todo by its title or the six dots on the right. A line shows where it wil
 
 Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline changes, completions, reopenings and deletions. Quick Add undoes typing first and can undo saved changes when the field is empty. Undo history lasts until you quit.
 
-## Keyboard shortcuts
+### Mac keyboard shortcuts
 
 | Key | In the list | In the editor |
 | --- | --- | --- |
@@ -32,7 +55,7 @@ Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline 
 
 ## Deadlines
 
-Press **⌘D** and type a date, time or short English phrase. The preview shows the local date and time that will be saved. It stays fixed until you change the deadline text. When you reopen a todo, the field shows the exact date and time.
+Press **⌘D** on Mac or tap the deadline field on iOS and type a date, time or short English phrase. The preview shows the local date and time that will be saved. It stays fixed until you change the deadline text. When you reopen a todo, the field shows the exact date and time.
 
 | What to type | How Todos reads it |
 | --- | --- |
@@ -53,7 +76,7 @@ Capitalization is optional. You can spell out numbers from one through twelve or
 
 Clear the field to remove the deadline. Due and overdue labels appear in the app only.
 
-## Data
+## Mac data
 
 Todos stores your list locally in `~/Library/Application Support/Todos/todos.sqlite3`. The first launch or command creates an empty database. If the database cannot be opened, press **⌘R** to retry.
 
@@ -74,7 +97,7 @@ The add command accepts one title and exits successfully only after commit. The 
 
 For a separate test list, set `TODOLIST_DATA_DIR` to a different folder when launching the executable.
 
-## Build and run
+## Build and run on Mac
 
 Use a Mac with a recent stable Rust toolchain and Xcode. GPUI compiles Metal shaders at runtime. Run `cargo run --locked` during development. For a locally signed Finder application, run the following from the project root.
 
@@ -83,7 +106,7 @@ Use a Mac with a recent stable Rust toolchain and Xcode. GPUI compiles Metal sha
 open target/release/Todos.app
 ```
 
-The bundle script uses Swift and AppKit only to draw the Dock icon at build time. The app itself uses Rust, GPUI and GPUI Component. The bundled Lucide icons are covered by [their license](packaging/LICENSE-LUCIDE).
+The bundle script uses Swift and AppKit to draw the Dock icon at build time. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from the same artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
 
 ## Checks
 
