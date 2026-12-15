@@ -368,6 +368,7 @@ impl Todos {
                 Input::new(&draft.title)
                     .aria_label("New todo title")
                     .appearance(false)
+                    .pl(px(2.))
                     .text_size(px(15.))
                     .flex_1()
                     .min_w_0(),
