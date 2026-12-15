@@ -1,14 +1,30 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+// Drag only a local reference. Task text and notes never leave the app.
+private struct TodoDrag: Codable, Transferable {
+    let id: UUID
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "local.todolist.todo", conformingTo: .data))
+            .visibility(.ownProcess)
+    }
+}
 
 struct TodosView: View {
     @Bindable var store: TodoStore
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var completedExpanded = false
+    @State private var otherCompletedExpanded = false
     @State private var editMode = EditMode.inactive
     @State private var searching = false
     @State private var adding = false
     @State private var title = ""
+    @State private var otherTitle = ""
+    @State private var dropTarget: TodoView?
+    @State private var movedID: UUID?
     @State private var editor: Draft?
     @FocusState private var focus: Field?
 
@@ -57,41 +73,136 @@ struct TodosView: View {
     private var content: some View {
         let open = store.snapshot.items.filter { !$0.done }
         let completed = store.snapshot.items.filter(\.done)
+        let view = store.snapshot.view
         return VStack(spacing: 0) {
             header(open: open.count, completed: completed.count)
+            viewSwitcher
             if searching { searchField }
-            if store.snapshot.items.isEmpty {
-                emptyState.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollViewReader { proxy in
-                    List {
-                        if open.isEmpty && !searching && !completedExpanded {
-                            Label("All caught up", systemImage: "checkmark")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color.iris)
-                                .frame(maxWidth: .infinity, minHeight: 65)
-                                .listRowSeparator(.hidden)
+            // Replace the list immediately. Only the incoming view moves.
+            todoList(open: open, completed: completed)
+                .id(view)
+                .keyframeAnimator(initialValue: 0.0, trigger: view) { content, remaining in
+                    content
+                        .offset(x: (view == .work ? 18 : -18) * remaining)
+                        .opacity(1 - 0.75 * remaining)
+                } keyframes: { _ in
+                    MoveKeyframe(reduceMotion ? 0.0 : 1.0)
+                    CubicKeyframe(0.0, duration: 0.22)
+                }
+                .clipped()
+            if !searching && !editMode.isEditing {
+                if adding { quickAdd.id(view) } else { newTodoButton }
+            }
+        }
+    }
+
+    private var viewSwitcher: some View {
+        HStack(spacing: 0) {
+            ForEach(TodoView.allCases, id: \.self) { view in
+                let selected = store.snapshot.view == view
+                let targeted = dropTarget == view && !selected
+                let received = movedID != nil && !selected
+                Button {
+                    switchView(to: view)
+                } label: {
+                    Label(view.rawValue, systemImage: received ? "checkmark" : (view == .personal ? "house" : "briefcase"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selected || targeted || received ? Color.iris : Color.primary.opacity(0.6))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color.iris.opacity(targeted || received ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 11))
+                        .overlay {
+                            if targeted { RoundedRectangle(cornerRadius: 11).stroke(Color.iris, lineWidth: 2) }
                         }
-                        rows(open)
-                        if !completed.isEmpty {
-                            completedHeader(count: completed.count)
-                            if completedExpanded || searching { rows(completed) }
-                        }
-                    }
-                    .environment(\.editMode, $editMode)
-                    .listStyle(.plain)
-                    .scrollDismissesKeyboard(.interactively)
-                    .onChange(of: store.snapshot.reveal) { _, id in
-                        guard let id else { return }
-                        withAnimation(animation) {
-                            if completed.contains(where: { $0.id == id }) { completedExpanded = true }
-                            proxy.scrollTo(id)
-                        }
-                    }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .keyboardShortcut(view == .personal ? "1" : "2")
+                .dropDestination(for: TodoDrag.self) { items, _ in
+                    guard items.count == 1, let item = items.first else { return false }
+                    return transfer(item.id, to: view)
+                } isTargeted: { hovering in
+                    if hovering { dropTarget = view }
+                    else if dropTarget == view { dropTarget = nil }
                 }
             }
-            if !searching && !editMode.isEditing {
-                if adding { quickAdd } else { newTodoButton }
+        }
+        .background {
+            GeometryReader { bounds in
+                RoundedRectangle(cornerRadius: 11)
+                    .fill(Color(uiColor: colorScheme == .dark ? .tertiarySystemBackground : .systemBackground))
+                    .shadow(color: .black.opacity(0.11), radius: 2, y: 1)
+                    .frame(width: bounds.size.width / 2)
+                    .offset(x: store.snapshot.view == .personal ? 0 : bounds.size.width / 2)
+            }
+        }
+        .padding(3)
+        .background(Color(uiColor: .tertiarySystemFill), in: RoundedRectangle(cornerRadius: 14))
+        .animation(animation, value: store.snapshot.view)
+        .animation(animation, value: dropTarget)
+        .sensoryFeedback(.success, trigger: movedID) { _, id in id != nil }
+        .task(id: movedID) {
+            guard movedID != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.3)) } catch { return }
+            withAnimation(animation) { movedID = nil }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    private func switchView(to view: TodoView) {
+        guard view != store.snapshot.view, editor == nil, store.perform(.switchView(view: view)) else { return }
+        searching = false
+        movedID = nil
+        dropTarget = nil
+        editMode = .inactive
+        swap(&completedExpanded, &otherCompletedExpanded)
+        swap(&title, &otherTitle)
+        adding = !title.isEmpty
+        focus = adding ? .title : nil
+    }
+
+    @discardableResult
+    private func transfer(_ id: UUID, to view: TodoView) -> Bool {
+        guard view != store.snapshot.view, !editMode.isEditing, editor == nil,
+              store.snapshot.items.contains(where: { $0.id == id }) else { return false }
+        return withAnimation(animation) {
+            guard store.perform(.transfer(id: id, to: view)) else { return false }
+            dropTarget = nil
+            movedID = id
+            return true
+        }
+    }
+
+    @ViewBuilder private func todoList(open: [Todo], completed: [Todo]) -> some View {
+        if store.snapshot.items.isEmpty {
+            emptyState.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollViewReader { proxy in
+                List {
+                    if open.isEmpty && !searching && !completedExpanded {
+                        Label("All caught up", systemImage: "checkmark")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.iris)
+                            .frame(maxWidth: .infinity, minHeight: 65)
+                            .listRowSeparator(.hidden)
+                    }
+                    rows(open)
+                    if !completed.isEmpty {
+                        completedHeader(count: completed.count)
+                        if completedExpanded || searching { rows(completed) }
+                    }
+                }
+                .environment(\.editMode, $editMode)
+                .listStyle(.plain)
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: store.snapshot.reveal, initial: true) { _, id in
+                    guard let id else { return }
+                    withAnimation(animation) {
+                        if completed.contains(where: { $0.id == id }) { completedExpanded = true }
+                        proxy.scrollTo(id)
+                    }
+                }
             }
         }
     }
@@ -101,13 +212,13 @@ struct TodosView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("My todos")
                     .font(.largeTitle.bold())
+                    .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                if open + completed > 0 && !searching {
-                    Text("\(open) open")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .contentTransition(.numericText())
-                }
+                let count = open + completed
+                Text(searching ? (count == 1 ? "1 result" : "\(count) results") : "\(open) open")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
             }
             .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
@@ -117,7 +228,10 @@ struct TodosView: View {
             } else if !searching {
                 if store.snapshot.canUndo && (!adding || title.isEmpty) {
                     Button {
-                        withAnimation(animation) { _ = store.perform(.undo) }
+                        withAnimation(animation) {
+                            movedID = nil
+                            store.perform(.undo)
+                        }
                     } label: {
                         Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
                     }
@@ -183,7 +297,8 @@ struct TodosView: View {
     }
 
     private func rows(_ items: [Todo]) -> some View {
-        ForEach(items) { todo in
+        let destination = store.snapshot.view.other
+        return ForEach(items) { todo in
             HStack(alignment: .top, spacing: 2) {
                 Button {
                     withAnimation(animation) { _ = store.perform(.toggle(id: todo.id)) }
@@ -224,11 +339,23 @@ struct TodosView: View {
                     .contentShape(Rectangle())
                 }
                 .accessibilityHint("Edit todo")
+                .draggable(TodoDrag(id: todo.id)) {
+                    Label(todo.title, systemImage: todo.done ? "checkmark.circle.fill" : "circle")
+                        .lineLimit(1)
+                        .padding(12)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                }
             }
             .buttonStyle(.plain)
             .disabled(editMode.isEditing)
             .alignmentGuide(.listRowSeparatorLeading) { _ in 46 }
             .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 20))
+            .swipeActions(edge: .leading) {
+                Button("Move to \(destination.rawValue)") {
+                    transfer(todo.id, to: destination)
+                }
+                .tint(.iris)
+            }
             .swipeActions {
                 Button("Delete", systemImage: "trash", role: .destructive) {
                     withAnimation(animation) { _ = store.perform(.delete(id: todo.id)) }

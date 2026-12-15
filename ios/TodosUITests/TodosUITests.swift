@@ -18,6 +18,94 @@ final class TodosUITests: XCTestCase {
         add(attachment)
     }
 
+    func testPersonalAndWorkKeepSeparateListsAndDrafts() {
+        let app = launch()
+        let personal = app.buttons["Personal"]
+        let work = app.buttons["Work"]
+        let title = app.textFields["Todo title"]
+        XCTAssertTrue(personal.isSelected)
+        let switcherY = work.frame.midY
+        app.buttons["New todo"].tap()
+        title.typeText("Book train tickets\n")
+        title.typeText("Buy coffee")
+        XCTAssertEqual(work.frame.midY, switcherY, accuracy: 1)
+        work.tap()
+        XCTAssertTrue(work.isSelected)
+        XCTAssertTrue(app.staticTexts["No todos yet"].waitForExistence(timeout: 3))
+        XCTAssertFalse(title.exists)
+        XCTAssertFalse(app.buttons["Complete Book train tickets"].exists)
+        XCTAssertFalse(app.buttons["Undo"].exists)
+        app.buttons["New todo"].tap()
+        title.typeText("Send the proposal")
+        app.buttons["Add & close"].tap()
+        XCTAssertTrue(app.buttons["Complete Send the proposal"].waitForExistence(timeout: 3))
+        capture("Work", app)
+        app.buttons["Search todos"].tap()
+        app.textFields["Search todos"].typeText("train")
+        XCTAssertFalse(app.buttons["Complete Book train tickets"].exists)
+        XCTAssertEqual(work.frame.midY, switcherY, accuracy: 1)
+        personal.tap()
+        XCTAssertFalse(app.textFields["Search todos"].exists)
+        XCTAssertTrue(title.waitForExistence(timeout: 3))
+        XCTAssertEqual(title.value as? String, "Buy coffee")
+        app.buttons["Add & close"].tap()
+        XCTAssertTrue(app.buttons["Complete Buy coffee"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Complete Send the proposal"].exists)
+        app.buttons["Complete Buy coffee"].tap()
+        XCTAssertTrue(app.buttons["Completed · 1"].waitForExistence(timeout: 3))
+        capture("Personal", app)
+        work.tap()
+        XCTAssertFalse(app.buttons["Completed · 1"].exists)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["Complete Send the proposal"].waitForExistence(timeout: 5))
+        XCTAssertTrue(work.isSelected)
+        XCTAssertFalse(app.buttons["Complete Book train tickets"].exists)
+    }
+
+    func testDragAndSwipeBetweenViews() {
+        let app = launch()
+        let work = app.buttons["Work"]
+        let personal = app.buttons["Personal"]
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        title.typeText("Book train tickets\n")
+        title.typeText("Send proposal")
+        app.buttons["Add & close"].tap()
+        let proposal = app.buttons["Send proposal"]
+        XCTAssertTrue(proposal.waitForExistence(timeout: 3))
+        func drag(to tab: XCUIElement) {
+            proposal.press(forDuration: 0.8, thenDragTo: tab, withVelocity: .slow, thenHoldForDuration: 0.5)
+        }
+        drag(to: work)
+        XCTAssertTrue(proposal.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(personal.isSelected)
+        XCTAssertTrue(app.buttons["Book train tickets"].exists)
+        app.buttons["Undo"].tap()
+        XCTAssertTrue(proposal.waitForExistence(timeout: 3))
+        proposal.swipeRight(velocity: .slow)
+        let move = app.buttons["Move to Work"]
+        if move.waitForExistence(timeout: 1) { move.tap() }
+        XCTAssertTrue(proposal.waitForNonExistence(timeout: 3))
+        work.tap()
+        XCTAssertTrue(proposal.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Book train tickets"].exists)
+        drag(to: personal)
+        XCTAssertTrue(app.staticTexts["No todos yet"].waitForExistence(timeout: 3))
+        XCTAssertTrue(work.isSelected)
+        personal.tap()
+        XCTAssertTrue(proposal.waitForExistence(timeout: 3))
+        XCTAssertLessThan(app.buttons["Book train tickets"].frame.minY, proposal.frame.minY)
+
+        app.buttons["Complete Send proposal"].tap()
+        app.buttons["Completed · 1"].tap()
+        drag(to: work)
+        XCTAssertTrue(proposal.waitForNonExistence(timeout: 3))
+        work.tap()
+        XCTAssertTrue(app.buttons["Reopen Send proposal"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Complete Send proposal"].exists)
+    }
+
     func testQuickAddSearchUndoAndPersistence() {
         let app = launch()
         capture("Empty", app)

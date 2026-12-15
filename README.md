@@ -1,6 +1,21 @@
 # Todos for macOS and iOS
 
-Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each installation keeps its own list. There is no automatic transfer or sync between devices.
+Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each device keeps its own lists. There is no automatic transfer or sync between devices.
+
+## Personal and Work
+
+Choose **Personal** or **Work** at the top of the window, or press **⌘1** or **⌘2**. Existing todos stay in Personal and Work starts empty. Todos reopens the last view you used.
+
+New todos, search results, completed items, counts and undo history belong to the selected view. Switching closes search. If you leave a title unfinished in Quick Add, it comes back when you return to that view during the same session. Turn on Reduce Motion in system settings to switch instantly.
+
+**To move a todo on Mac**, drag its title or grip **right for Work** or **left for Personal**. Keep the mouse button down while the ring fills for 0.45 seconds. Release when the preview turns purple, even if the pointer has gone past the window edge. Releasing early, dragging back to the starting point or pressing **Esc** cancels the move. Vertical drags reorder the list.
+
+You can still drag onto the other tab, including from search results. On a touchscreen, touch and hold the title first.
+
+- **Mac** — You can also select a todo and click **Move** or press **⇧⌘M**.
+- **iPhone and iPad** — Swipe right and tap **Move to Work** or **Move to Personal**.
+
+The destination shows a checkmark and the current list stays open. The todo goes to the end of its section with its notes, deadline and completion status intact. Open the destination to see the last todo you moved. To put it back in its original spot, use **Undo** in the list it came from. Close search first if it's open.
 
 ## iPhone and iPad
 
@@ -31,7 +46,7 @@ Checking off a todo selects the next open one, or the previous one at the end of
 
 Press **⌘F** in the list or click the magnifying glass to search titles and descriptions, including collapsed completed todos. Use **↑** and **↓** to select a match. Press **Return** or click a result to show it in the list. **Esc** returns to where you were. Press **⌘F** again to replace the search text.
 
-Drag a todo by its title or the six dots on the right. A line shows where it will land. Hold near the top or bottom of the list to scroll, or press **Esc** to cancel. You can also select a todo and press **⌥↑** or **⌥↓** to move it one place. Moves stay within the open or completed section and the order is saved automatically.
+To reorder a list, drag a todo by its title or the six dots on the right. A line shows where it will land. Hold near the top or bottom of the list to scroll, or press **Esc** to cancel. You can also select a todo and press **⌥↑** or **⌥↓** to move it one place. Each section saves its own order automatically.
 
 Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline changes, completions, reopenings and deletions. Quick Add undoes typing first and can undo saved changes when the field is empty. Undo history lasts until you quit.
 
@@ -43,6 +58,7 @@ Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline 
 | ⌘F | Find todos | |
 | ↑ / ↓ | Select a todo | Move through text |
 | ⌥↑ / ⌥↓ | Move the selected todo up or down | |
+| ⇧⌘M | Move the selected todo to the other list | |
 | Return | Edit the selected todo | Save from the title or deadline, or insert a line break in the description |
 | Space | Mark done or reopen | Type a space |
 | ⇧⌘C | Show or hide completed todos | |
@@ -78,7 +94,7 @@ Clear the field to remove the deadline. Due and overdue labels appear in the app
 
 ## Mac data
 
-Todos stores your list locally in `~/Library/Application Support/Todos/todos.sqlite3`. The first launch or command creates an empty database. If the database cannot be opened, press **⌘R** to retry.
+Todos stores both lists locally in `~/Library/Application Support/Todos/todos.sqlite3`. The first launch or command creates an empty database. If the database cannot be opened, press **⌘R** to retry.
 
 Each change commits in its own SQLite transaction. Other instances on this Mac can add todos concurrently. The window checks for changes every two seconds and when it regains focus. If a todo changes elsewhere while you're editing it, choose **Save as new** to keep your draft as a separate todo, or press **Esc** to see the latest list. Undo skips todos changed by another writer.
 
@@ -91,9 +107,13 @@ After building the app, run these commands from the project root to add a todo o
 ```sh
 target/release/todolist --add "Buy coffee"
 target/release/todolist --export-json > todos-export.json
+target/release/todolist --view work --add "Send the proposal"
+target/release/todolist --view work --export-json > work-export.json
 ```
 
-The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos. It omits deleted items, IDs and revision history.
+Commands default to Personal so existing scripts keep targeting the same list. Use `--view work` or `--view personal` before the command to choose a list explicitly. Commands leave the app's selected view unchanged.
+
+The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos from the chosen list. It omits deleted items, IDs and revision history.
 
 For a separate test list, set `TODOLIST_DATA_DIR` to a different folder when launching the executable.
 

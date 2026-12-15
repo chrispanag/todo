@@ -4,6 +4,7 @@
 
 # Local todo data when TODOLIST_DATA_DIR points inside the checkout
 todos-export.json
+work-export.json
 todos.sqlite3
 todos.sqlite3-*
 

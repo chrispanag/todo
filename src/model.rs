@@ -8,6 +8,29 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TodoView {
+    #[default]
+    Personal,
+    Work,
+}
+
+impl TodoView {
+    pub fn other(self) -> Self {
+        match self {
+            Self::Personal => Self::Work,
+            Self::Work => Self::Personal,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Personal => "Personal",
+            Self::Work => "Work",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Todo {
     pub title: String,
@@ -124,12 +147,17 @@ pub enum Undo {
         previous_selection: Option<Uuid>,
     },
     Move(Vec<Key>),
+    Transfer {
+        key: Key,
+        original_position: i64,
+        before: Todo,
+    },
 }
 
 impl Undo {
     fn keys_mut(&mut self) -> &mut [Key] {
         match self {
-            Self::Write { key, .. } => std::slice::from_mut(key),
+            Self::Write { key, .. } | Self::Transfer { key, .. } => std::slice::from_mut(key),
             Self::Move(path) => path,
         }
     }
@@ -161,6 +189,14 @@ impl List {
     }
 
     pub fn refresh(&mut self, items: Vec<Record>) {
+        self.refresh_with_stale_transfers(items, &HashSet::new());
+    }
+
+    pub(crate) fn refresh_with_stale_transfers(
+        &mut self,
+        items: Vec<Record>,
+        stale: &HashSet<Uuid>,
+    ) {
         let selection = self.selected_id();
         // Check by identity since a slot may now belong to a different todo.
         let by_id = |rows: &[Record]| {
@@ -170,13 +206,14 @@ impl List {
         };
         let previous = by_id(&self.items);
         let current = by_id(&items);
-        let changed = |key: &Key| previous.get(&key.id) != current.get(&key.id);
+        let changed =
+            |key: &Key| stale.contains(&key.id) || previous.get(&key.id) != current.get(&key.id);
         // If a move can no longer be undone, older moves that depend on the
         // same slots cannot be replayed safely. Unrelated text edits still can.
         let mut blocked = HashSet::new();
         self.history.reverse();
         self.history.retain(|entry| match entry {
-            Undo::Write { key, .. } => !changed(key),
+            Undo::Write { key, .. } | Undo::Transfer { key, .. } => !changed(key),
             Undo::Move(path) => {
                 if path
                     .iter()
@@ -305,16 +342,34 @@ impl List {
             old
         } else {
             let i = self.index(key.id).unwrap();
-            let pos = self.order().iter().position(|&id| id == i).unwrap();
-            let old = self.items.remove(i);
-            let order = self.order();
-            self.selected = order.get(pos).or(order.last()).copied();
-            Some(old.todo)
+            Some(self.remove(i).todo)
         };
         self.history.push(Undo::Write {
             key,
             before,
             previous_selection,
+        });
+    }
+
+    fn remove(&mut self, index: usize) -> Record {
+        let pos = self.order().iter().position(|&i| i == index);
+        let removed = self.items.remove(index);
+        let order = self.order();
+        self.selected = pos.and_then(|i| order.get(i)).or(order.last()).copied();
+        removed
+    }
+
+    pub(crate) fn apply_transfer(&mut self, index: usize, key: Key) {
+        let selected = self.selected_id();
+        let removed = self.remove(index);
+        // A drag can start on a different row from the keyboard selection.
+        if let Some(i) = selected.and_then(|id| self.index(id)) {
+            self.selected = Some(i);
+        }
+        self.history.push(Undo::Transfer {
+            key,
+            original_position: removed.key.position,
+            before: removed.todo,
         });
     }
 
@@ -335,13 +390,14 @@ impl List {
     }
 
     pub fn apply_undo(&mut self, key: Key) {
-        let Some(Undo::Write {
-            key: expected,
-            before,
-            previous_selection,
-        }) = self.history.pop()
-        else {
-            unreachable!("expected a saved todo change")
+        let (expected, before, previous_selection) = match self.history.pop() {
+            Some(Undo::Write {
+                key,
+                before,
+                previous_selection,
+            }) => (key, before, previous_selection),
+            Some(Undo::Transfer { key, before, .. }) => (key, Some(before), None),
+            _ => unreachable!("expected a saved todo change"),
         };
         debug_assert_eq!(expected.id, key.id);
         self.selected = if let Some(todo) = before {

@@ -64,6 +64,210 @@ fn sqlite_round_trip_and_export_preserve_duplicates_order_and_deadlines() -> Res
 }
 
 #[test]
+fn v1_todos_keep_their_keys_and_pending_revisions_in_personal() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Connection::open(dir.path().join("todos.sqlite3"))?;
+    db.execute_batch(include_str!("../schema.sql"))?;
+    let id = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO todos(position, id, revision, title, description, done)
+         VALUES(8, ?1, 3, 'Tickets', 'Evening train', 1)",
+        [id],
+    )?;
+    drop(db);
+
+    let mut store = Store::open(dir.path())?;
+    assert_eq!(store.view(), TodoView::Personal);
+    let mut list = List::new(store.load()?);
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(
+        list.items[0].key,
+        Key {
+            id,
+            position: 8,
+            revision: 3
+        }
+    );
+    assert!(list.items[0].todo.done);
+    assert_eq!(list.items[0].todo.description, "Evening train");
+    assert_eq!(pending(&store, id), 3);
+    let mut other = List::default();
+    store.switch_view(TodoView::Work, &mut list, &mut other)?;
+    assert!(list.items.is_empty());
+    assert_eq!(Store::open(dir.path())?.view(), TodoView::Work);
+    Ok(())
+}
+
+#[test]
+fn switching_isolates_writes_moves_exports_and_history_across_refreshes() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut personal_writer = Store::open(dir.path())?;
+    let mut list = List::default();
+    let mut other = List::default();
+    let home = store.write(None, Some(&todo("Home")))?;
+    list.apply(home, Some(todo("Home")));
+    store.switch_view(TodoView::Work, &mut list, &mut other)?;
+    assert!(list.history.is_empty());
+    let work = store.write(None, Some(&todo("Invoice")))?;
+    list.apply(work, Some(todo("Invoice")));
+    assert!(store.write(Some(home), None).is_err());
+    assert!(store.write(Some(home), Some(&todo("Mistake"))).is_err());
+    assert!(store.reorder(&[work, home]).is_err());
+    assert_eq!(store.load()?, list.items);
+    let mut json = Vec::new();
+    store.export(&mut json)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json)?,
+        serde_json::to_value([todo("Invoice")])?
+    );
+
+    // Another running window remains on its own view and can update it.
+    let new = personal_writer.write(None, Some(&todo("Coffee")))?;
+    store.switch_view(TodoView::Personal, &mut list, &mut other)?;
+    assert_eq!(list.items, personal_writer.load()?);
+    assert_eq!(list.selected_id(), Some(home.id));
+    list.apply_move(store.reorder(&list.move_path(0, 1).unwrap())?, false);
+    store.switch_view(TodoView::Work, &mut list, &mut other)?;
+    assert_eq!(list.items[0].key, work);
+    store.undo(&mut list)?;
+    assert!(store.load()?.is_empty());
+    store.switch_view(TodoView::Personal, &mut list, &mut other)?;
+    assert_eq!(list.items[0].key.id, new.id);
+    store.undo(&mut list)?;
+    store.undo(&mut list)?;
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].key.id, new.id);
+    assert_eq!(store.load()?, list.items);
+    Ok(())
+}
+
+#[test]
+fn transfers_preserve_the_row_append_and_undo_to_the_original_slot() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    let mut other = List::default();
+    let first = store.write(None, Some(&todo("First")))?;
+    let value = Todo {
+        done: true,
+        description: "Remember the receipt".into(),
+        deadline: Some(Deadline::At("2027-01-02T09:30:00".parse()?)),
+        ..todo("Tickets")
+    };
+    let key = store.write(None, Some(&value))?;
+    let last = store.write(None, Some(&todo("Last")))?;
+    list.refresh(store.load()?);
+    store.switch_view(TodoView::Work, &mut list, &mut other)?;
+    let existing = store.write(None, Some(&todo("Tickets")))?;
+    store.switch_view(TodoView::Personal, &mut list, &mut other)?;
+
+    // Search can start a drag on a completed item while its section is closed.
+    assert!(!list.completed_expanded);
+    store.transfer(&mut list, key, TodoView::Work)?;
+    assert_eq!(store.view(), TodoView::Personal);
+    assert_eq!(list.selected_id(), Some(first.id));
+    assert_eq!(list.items, store.load()?);
+    assert_eq!(list.items.len(), 2);
+    assert_eq!(list.items[1].key, last);
+    assert_eq!(pending(&store, key.id), 2);
+    assert_eq!(
+        store.switch_view(TodoView::Work, &mut list, &mut other)?,
+        Some(key.id)
+    );
+    assert_eq!(list.items.len(), 2);
+    assert_eq!(list.items[0].key, existing);
+    assert_eq!(list.items[1].key.id, key.id);
+    assert_eq!(list.items[1].todo, value);
+    assert!(list.history.is_empty());
+    assert_eq!(Store::open(dir.path())?.load()?, list.items);
+
+    store.switch_view(TodoView::Personal, &mut list, &mut other)?;
+    store.undo(&mut list)?;
+    assert_eq!(list.items[1].key, Key { revision: 3, ..key });
+    assert_eq!(list.items[1].todo, value);
+    assert_eq!(list.selected_id(), Some(key.id));
+    assert!(list.completed_expanded);
+    assert_eq!(pending(&store, key.id), 3);
+    assert_eq!(
+        store.switch_view(TodoView::Work, &mut list, &mut other)?,
+        None
+    );
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].key, existing);
+    Ok(())
+}
+
+#[test]
+fn undo_transfer_rebases_earlier_reorders_and_edits() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    for title in ["first", "second"] {
+        list.apply(store.write(None, Some(&todo(title)))?, Some(todo(title)));
+    }
+    let path = list.step_path(-1).unwrap();
+    list.apply_move(store.reorder(&path)?, false);
+    let key = list.items[0].key;
+    store.transfer(&mut list, key, TodoView::Work)?;
+    for expected in [2, 2, 1, 0] {
+        store.undo(&mut list)?;
+        assert_eq!(list.items.len(), expected);
+        assert_eq!(store.load()?, list.items);
+    }
+    assert!(list.history.is_empty());
+    assert!(store.read_view(TodoView::Work)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stale_transfers_cannot_overwrite_edits_or_block_unrelated_undo() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut writer = Store::open(dir.path())?;
+    let mut list = List::default();
+    list.apply(store.write(None, Some(&todo("Keep")))?, Some(todo("Keep")));
+    let key = store.write(None, Some(&todo("Original")))?;
+    list.apply(key, Some(todo("Original")));
+    assert!(store.transfer(&mut list, key, TodoView::Personal).is_err());
+    let latest = writer.write(Some(key), Some(&todo("Updated")))?;
+    assert!(store.transfer(&mut list, key, TodoView::Work).is_err());
+    assert_eq!(list.items.len(), 2);
+    assert!(store.refresh_if_changed(&mut list)?);
+    store.transfer(&mut list, latest, TodoView::Work)?;
+    writer.switch_view(TodoView::Work, &mut List::default(), &mut List::default())?;
+    let moved = writer.load()?[0].key;
+    writer.write(Some(moved), Some(&todo("Edited in Work")))?;
+    assert!(store.undo(&mut list).is_err());
+    assert!(store.refresh_if_changed(&mut list)?);
+    assert_eq!(list.history.len(), 1);
+    store.undo(&mut list)?;
+    assert!(store.load()?.is_empty());
+    assert_eq!(writer.load()?[0].todo.title, "Edited in Work");
+    Ok(())
+}
+
+#[test]
+fn failed_switch_keeps_the_current_list_and_destination_intact() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    let mut other = List::default();
+    list.apply(store.write(None, Some(&todo("Home")))?, Some(todo("Home")));
+    store.db.execute_batch("PRAGMA query_only=ON")?;
+    assert!(
+        store
+            .switch_view(TodoView::Work, &mut list, &mut other)
+            .is_err()
+    );
+    assert_eq!(store.view(), TodoView::Personal);
+    assert_eq!(list.history.len(), 1);
+    assert_eq!(list.items, store.load()?);
+    assert!(other.items.is_empty());
+    Ok(())
+}
+
+#[test]
 fn newer_databases_are_rejected_without_changing_todos() -> Result<()> {
     let dir = tempdir()?;
     let mut store = Store::open(dir.path())?;

@@ -20,7 +20,15 @@ struct Todo: Identifiable, Decodable, Equatable {
     let deadline: Deadline?
 }
 
+enum TodoView: String, Codable, CaseIterable {
+    case personal = "Personal"
+    case work = "Work"
+
+    var other: TodoView { self == .personal ? .work : .personal }
+}
+
 struct Snapshot: Decodable {
+    var view: TodoView = .personal
     var items: [Todo] = []
     var canUndo = false
     var reveal: UUID?
@@ -28,11 +36,13 @@ struct Snapshot: Decodable {
 
 enum Action: Encodable {
     case read
+    case switchView(view: TodoView)
     case preview(input: String)
     case save(id: UUID?, title: String, description: String, deadline: String?)
     case toggle(id: UUID)
     case delete(id: UUID)
     case move(id: UUID, to: UUID)
+    case transfer(id: UUID, to: TodoView)
     case undo
 }
 
@@ -50,7 +60,7 @@ private struct StoreError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-// All calls are serialized by TodoStore. Rust owns the connection, list and undo stack.
+// All calls are serialized by TodoStore. Rust owns the connection, lists and undo stacks.
 private final class Session {
     let handle: OpaquePointer
 
@@ -86,8 +96,14 @@ final class TodoStore {
     private(set) var snapshot = Snapshot()
     private(set) var loadError: String?
     var saveError: String?
-    var query = "" {
-        didSet { if oldValue != query { perform(.read) } }
+    private var searchText = ""
+    var query: String {
+        get { searchText }
+        set {
+            guard searchText != newValue else { return }
+            searchText = newValue
+            perform(.read)
+        }
     }
 
     init(folder: URL = URL.applicationSupportDirectory.appending(path: "Todos")) {
@@ -117,6 +133,10 @@ final class TodoStore {
         guard let session else { return false }
         do {
             snapshot = try session.run(action, query: query)
+            if case .switchView = action {
+                searchText = ""
+                saveError = nil
+            }
             return true
         } catch {
             saveError = error.localizedDescription

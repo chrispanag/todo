@@ -1,7 +1,7 @@
 //! Swift owns one session on the main actor. Only UTF-8 strings and an opaque
 //! handle cross the ABI. See ios/Todos/Todos.h for the ownership contract.
 use crate::{
-    model::{Deadline, List, Record, SearchResults, Todo, Urgency},
+    model::{Deadline, List, Record, SearchResults, Todo, TodoView, Urgency},
     storage::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,7 @@ use uuid::Uuid;
 struct Session {
     store: Store,
     list: List,
+    other_list: List,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +33,9 @@ struct Request {
 #[serde(rename_all = "camelCase")]
 enum Action {
     Read {},
+    SwitchView {
+        view: TodoView,
+    },
     Preview {
         input: String,
     },
@@ -50,6 +54,10 @@ enum Action {
     Move {
         id: Uuid,
         to: Uuid,
+    },
+    Transfer {
+        id: Uuid,
+        to: TodoView,
     },
     Undo {},
 }
@@ -98,6 +106,7 @@ impl<'a> Row<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
+    view: TodoView,
     items: Vec<Row<'a>>,
     can_undo: bool,
     reveal: Option<Uuid>,
@@ -110,7 +119,14 @@ impl Session {
         // Swift owns the disclosure state. Search and undo can operate on
         // completed items even when the section is hidden on screen.
         list.completed_expanded = true;
-        Ok(Self { store, list })
+        Ok(Self {
+            store,
+            list,
+            other_list: List {
+                completed_expanded: true,
+                ..List::default()
+            },
+        })
     }
 
     fn index(&self, id: Uuid) -> Result<usize> {
@@ -128,10 +144,20 @@ impl Session {
     }
 
     fn run(&mut self, request: Request) -> Result<String> {
-        let Request { now, query, action } = request;
+        let Request {
+            now,
+            mut query,
+            action,
+        } = request;
         let mut reveal = None;
         match action {
             Action::Read {} => {}
+            Action::SwitchView { view } => {
+                reveal = self
+                    .store
+                    .switch_view(view, &mut self.list, &mut self.other_list)?;
+                query.clear();
+            }
             Action::Preview { input } => {
                 let due = Deadline::parse(&input, now)
                     .map_err(anyhow::Error::msg)?
@@ -177,6 +203,10 @@ impl Session {
                 let inverse = self.store.reorder(&path)?;
                 self.list.apply_move(inverse, false);
             }
+            Action::Transfer { id, to } => {
+                let key = self.list.items[self.index(id)?].key;
+                self.store.transfer(&mut self.list, key, to)?;
+            }
             Action::Undo {} => {
                 self.store.undo(&mut self.list)?;
                 reveal = self.list.selected_id();
@@ -192,6 +222,7 @@ impl Session {
                 .collect()
         };
         Ok(serde_json::to_string(&Snapshot {
+            view: self.store.view(),
             items,
             can_undo: !self.list.history.is_empty(),
             reveal,

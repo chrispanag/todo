@@ -49,6 +49,43 @@ struct StoreTests {
         precondition(store.perform(.undo) && store.perform(.undo))
         precondition(store.snapshot.items.isEmpty && !store.snapshot.canUndo)
 
+        precondition(store.snapshot.view == .personal)
+        precondition(store.perform(.save(id: nil, title: "Coffee", description: notes, deadline: due.input)))
+        let personal = store.snapshot.items[0]
+        precondition(store.perform(.toggle(id: personal.id)))
+        store.query = "milk"
+        precondition(store.perform(.switchView(view: .work)))
+        precondition(store.snapshot.view == .work && store.query.isEmpty)
+        precondition(store.snapshot.items.isEmpty && !store.snapshot.canUndo && store.snapshot.reveal == nil)
+        precondition(!store.perform(.delete(id: personal.id)))
+        precondition(store.perform(.save(id: nil, title: "Invoice", description: "", deadline: nil)))
+        let work = store.snapshot.items[0]
+        store.query = "milk"
+        precondition(store.snapshot.items.isEmpty)
+        precondition(store.perform(.switchView(view: .personal)))
+        precondition(store.snapshot.items.count == 1 && store.snapshot.items[0].done)
+        precondition(store.perform(.undo) && store.snapshot.items == [personal])
+        precondition(store.perform(.switchView(view: .work)))
+        let restored = TodoStore(folder: folder)
+        precondition(restored.snapshot.view == .work && restored.snapshot.items == [work])
+        precondition(store.perform(.undo) && store.snapshot.items.isEmpty)
+        precondition(store.perform(.switchView(view: .personal)))
+        precondition(store.snapshot.items == [personal])
+
+        precondition(store.perform(.toggle(id: personal.id)))
+        let completed = store.snapshot.items[0]
+        store.query = "milk"
+        precondition(!store.perform(.transfer(id: personal.id, to: .personal)))
+        precondition(store.perform(.transfer(id: personal.id, to: .work)))
+        precondition(store.snapshot.items.isEmpty && store.snapshot.view == .personal)
+        precondition(store.perform(.switchView(view: .work)))
+        precondition(store.snapshot.items == [completed] && !store.snapshot.canUndo)
+        precondition(store.snapshot.reveal == completed.id)
+        precondition(store.perform(.switchView(view: .personal)))
+        precondition(store.perform(.undo) && store.snapshot.items == [completed])
+        precondition(store.perform(.undo) && store.snapshot.items == [personal])
+        precondition(store.perform(.switchView(view: .work)) && store.snapshot.items.isEmpty)
+
         let blocked = TodoStore(folder: folder.appending(path: "todos.sqlite3"))
         precondition(blocked.loadError != nil)
         print("Todos Swift/Rust integration tests passed")
