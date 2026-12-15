@@ -1,10 +1,10 @@
-// Render the dock icon at each macOS scale using only the system drawing APIs.
+// Render the macOS icon set, or the full-bleed iOS icon with --ios.
 import AppKit
 
-func render(_ pixels: Int) -> Data {
+func render(_ pixels: Int, ios: Bool = false) -> Data {
     let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        bitsPerSample: 8, samplesPerPixel: ios ? 3 : 4, hasAlpha: !ios, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 32)!
     NSGraphicsContext.saveGraphicsState()
     defer { NSGraphicsContext.restoreGraphicsState() }
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
@@ -15,19 +15,26 @@ func render(_ pixels: Int) -> Data {
                             xRadius: 185, yRadius: 185)
     let violet = NSColor(srgbRed: 0.29, green: 0.22, blue: 0.73, alpha: 1)
     let iris = NSColor(srgbRed: 0.57, green: 0.51, blue: 1, alpha: 1)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowOffset = NSSize(width: 0, height: -15)
-    shadow.shadowBlurRadius = 21
-    shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
-    shadow.set()
-    violet.setFill()
-    tile.fill()
-    NSGraphicsContext.restoreGraphicsState()
-    NSGradient(starting: violet, ending: iris)!.draw(in: tile, angle: 78)
-    NSColor.white.withAlphaComponent(0.24).setStroke()
-    tile.lineWidth = 6
-    tile.stroke()
+    if ios {
+        let context = NSGraphicsContext.current!.cgContext
+        NSGradient(starting: violet, ending: iris)!.draw(in: NSRect(x: 0, y: 0, width: 1024, height: 1024), angle: 78)
+        context.translateBy(x: -64, y: -64)
+        context.scaleBy(x: 1.125, y: 1.125)
+    } else {
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowOffset = NSSize(width: 0, height: -15)
+        shadow.shadowBlurRadius = 21
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.25)
+        shadow.set()
+        violet.setFill()
+        tile.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSGradient(starting: violet, ending: iris)!.draw(in: tile, angle: 78)
+        NSColor.white.withAlphaComponent(0.24).setStroke()
+        tile.lineWidth = 6
+        tile.stroke()
+    }
 
     let ring = NSBezierPath()
     ring.appendArc(withCenter: CGPoint(x: 512, y: 512), radius: 263,
@@ -46,6 +53,12 @@ func render(_ pixels: Int) -> Data {
     NSColor.white.setStroke()
     tick.stroke()
     return bitmap.representation(using: .png, properties: [:])!
+}
+
+if CommandLine.arguments.contains("--ios") {
+    let path = "ios/Todos/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+    try render(1024, ios: true).write(to: URL(fileURLWithPath: path))
+    exit(0)
 }
 
 for size in [16, 32, 128, 256, 512] {

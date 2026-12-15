@@ -1,8 +1,6 @@
 #[cfg(not(target_os = "macos"))]
-compile_error!("Todos only supports macOS");
+compile_error!("The desktop executable requires macOS. For iOS, build ios/Todos.xcodeproj.");
 
-mod model;
-mod storage;
 mod view;
 
 use chrono::{Local, Timelike};
@@ -14,9 +12,11 @@ use gpui_component::{
     Root, Theme,
     input::{self, InputEvent, InputState, TextareaState},
 };
-use model::{Deadline, Key, List, Record, Todo};
 use std::time::Duration;
-use storage::Store;
+use todolist::{
+    model::{self, Deadline, Key, List, Record, Todo, TodoView},
+    storage::Store,
+};
 
 actions!(
     todos,
@@ -33,7 +33,10 @@ actions!(
         Next,
         MoveUp,
         MoveDown,
+        TransferTodo,
         CancelDrag,
+        ShowPersonal,
+        ShowWork,
         Retry
     ]
 );
@@ -51,6 +54,10 @@ gpui_kit_assets::icon_assets!(
         ChevronRight,
         GripVertical,
         Search,
+        House,
+        Briefcase,
+        ArrowLeft,
+        ArrowRight,
         Close,
         Undo2
     ]
@@ -58,10 +65,29 @@ gpui_kit_assets::icon_assets!(
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref().and_then(|s| s.to_str()) {
+    let mut command = args.next();
+    let mut view = TodoView::Personal;
+    if command.as_deref() == Some("--view".as_ref()) {
+        let usage = "Usage: todolist --view personal|work --add <title> | --export-json";
+        view = match args.next().as_deref().and_then(|s| s.to_str()) {
+            Some("personal") => TodoView::Personal,
+            Some("work") => TodoView::Work,
+            _ => anyhow::bail!(usage),
+        };
+        command = args.next();
+        anyhow::ensure!(
+            matches!(
+                command.as_deref().and_then(|s| s.to_str()),
+                Some("--add" | "--export-json")
+            ),
+            usage
+        );
+    }
+    match command.as_deref().and_then(|s| s.to_str()) {
         Some("--export-json") => {
             anyhow::ensure!(args.next().is_none(), "Usage: todolist --export-json");
-            return Store::local()?.export(std::io::BufWriter::new(std::io::stdout().lock()));
+            return Store::local_for(view)?
+                .export(std::io::BufWriter::new(std::io::stdout().lock()));
         }
         Some("--add") => {
             let title = args
@@ -73,7 +99,7 @@ fn main() -> anyhow::Result<()> {
                 !title.is_empty() && args.next().is_none(),
                 "Usage: todolist --add <title>"
             );
-            Store::local()?.write(
+            Store::local_for(view)?.write(
                 None,
                 Some(&Todo {
                     title: title.into(),
@@ -129,12 +155,15 @@ fn setup_shortcuts(cx: &mut App) {
         KeyBinding::new("down", Next, list),
         KeyBinding::new("alt-up", MoveUp, list),
         KeyBinding::new("alt-down", MoveDown, list),
+        KeyBinding::new("cmd-shift-m", TransferTodo, list),
         KeyBinding::new("escape", CancelDrag, list),
         KeyBinding::new("space", ToggleDone, list),
         KeyBinding::new("cmd-backspace", DeleteTodo, list),
         KeyBinding::new("cmd-z", input::Undo, list),
         KeyBinding::new("cmd-shift-c", ToggleCompleted, list),
         KeyBinding::new("cmd-d", SetDeadline, Some("Todos")),
+        KeyBinding::new("cmd-1", ShowPersonal, Some("Todos")),
+        KeyBinding::new("cmd-2", ShowWork, Some("Todos")),
         KeyBinding::new("cmd-r", Retry, Some("LoadError")),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -155,6 +184,7 @@ fn setup_shortcuts(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Move Todo Up", MoveUp),
             MenuItem::action("Move Todo Down", MoveDown),
+            MenuItem::action("Move to Other List", TransferTodo),
             MenuItem::separator(),
             MenuItem::action("Cut", input::Cut),
             MenuItem::action("Copy", input::Copy),
@@ -205,12 +235,18 @@ impl Draft {
 struct Todos {
     store: Option<Store>,
     list: List,
+    other_list: List,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    other_scroll: ScrollHandle,
     motion: view::Motion,
+    drag_origin: gpui::Point<gpui::Pixels>,
+    drag_hold: view::DragHold,
     dragging: Option<Key>,
+    transferred: Option<Key>,
     find: Option<view::Find>,
     draft: Option<Draft>,
+    other_draft: Option<Draft>,
     load_error: Option<String>,
     save_error: Option<String>,
 }
@@ -222,12 +258,18 @@ impl Todos {
         let mut todos = Self {
             store: None,
             list: List::default(),
+            other_list: List::default(),
             focus,
             scroll: ScrollHandle::new(),
+            other_scroll: ScrollHandle::new(),
             motion: view::Motion::new(cx.background_executor().now()),
+            drag_origin: Default::default(),
+            drag_hold: Default::default(),
             dragging: None,
+            transferred: None,
             find: None,
             draft: None,
+            other_draft: None,
             load_error: None,
             save_error: None,
         };
@@ -278,16 +320,53 @@ impl Todos {
         cx.notify();
     }
 
+    fn switch_view(&mut self, view: TodoView, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = &mut self.store else { return };
+        if view == store.view() {
+            return;
+        }
+        let arrival = match store.switch_view(view, &mut self.list, &mut self.other_list) {
+            Ok(arrival) => arrival,
+            Err(error) => {
+                self.save_error = Some(format!("Couldn't switch lists. {error:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        if self.dragging.take().is_some() {
+            cx.stop_active_drag(window);
+        }
+        self.find = None;
+        self.transferred = None;
+        self.save_error = None;
+        std::mem::swap(&mut self.scroll, &mut self.other_scroll);
+        // Keep unfinished input with its own list, including its text undo stack.
+        self.draft
+            .take_if(|draft| draft.quick && !draft.has_title(cx));
+        std::mem::swap(&mut self.draft, &mut self.other_draft);
+        if let Some(draft) = &self.draft {
+            draft.title.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        self.motion
+            .switch_view(view, cx.background_executor().now(), cx.reduce_motion());
+        if let Some(id) = arrival
+            && self.draft.is_none()
+        {
+            self.list.select_result(id);
+            self.reveal(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(store) = &mut self.store else { return };
-        match store
-            .changed()
-            .and_then(|changed| changed.then(|| store.load()).transpose())
-        {
-            Ok(None) => return,
-            Ok(Some(items)) => {
+        match store.refresh_if_changed(&mut self.list) {
+            Ok(false) => return,
+            Ok(true) => {
                 self.motion.settle();
-                self.list.refresh(items);
                 if let Some(find) = &mut self.find {
                     find.refresh(&self.list, cx);
                 }
@@ -464,12 +543,46 @@ impl Todos {
         let Some(store) = &mut self.store else { return };
         match store.undo(&mut self.list) {
             Ok(()) => {
+                self.transferred = None;
                 self.motion.settle();
                 self.save_error = None;
                 self.reveal(cx);
             }
             Err(error) => self.write_failed(error, cx),
         }
+    }
+
+    fn transfer(&mut self, key: Key, cx: &mut Context<Self>) {
+        let Some(store) = &mut self.store else { return };
+        if self.draft.is_some() {
+            return;
+        }
+        let selected = self.list.selected_id() == Some(key.id);
+        if let Err(error) = store.transfer(&mut self.list, key, store.view().other()) {
+            self.write_failed(error, cx);
+            return;
+        }
+        self.motion.settle();
+        self.save_error = None;
+        if let Some(find) = &mut self.find {
+            find.refresh(&self.list, cx);
+        } else if selected {
+            self.reveal(cx);
+        }
+        self.transferred = Some(key);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1300))
+                .await;
+            _ = this.update(cx, |this, cx| {
+                if this.transferred == Some(key) {
+                    this.transferred = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn move_todo(&mut self, path: Option<Vec<Key>>, cx: &mut Context<Self>) {

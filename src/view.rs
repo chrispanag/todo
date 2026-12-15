@@ -4,6 +4,7 @@ mod reorder;
 
 pub(crate) use find::Find;
 pub(crate) use motion::Motion;
+pub(crate) use reorder::DragHold;
 
 use super::*;
 use gpui::{
@@ -13,6 +14,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme, Icon, Sizable,
     input::{Input, Textarea},
+    tooltip::Tooltip,
 };
 use gpui_kit_assets::IconName;
 use model::Urgency;
@@ -24,6 +26,8 @@ struct Colors {
     quiet: Rgba,
     rule: Rgba,
     wash: Rgba,
+    track: Rgba,
+    thumb: Rgba,
     tint: Rgba,
     selected: Rgba,
     late: Rgba,
@@ -40,6 +44,8 @@ impl Colors {
             quiet: color(0x686975, 0xbabac5),
             rule: color(0xe9e9ed, 0x3a3b40),
             wash: color(0xf8f8fa, 0x292a2e),
+            track: color(0xefeff2, 0x191a1d),
+            thumb: color(0xffffff, 0x3a3b40),
             tint: color(0x594ed3, 0xb3adff),
             selected: color(0xf0effb, 0x343349),
             late: color(0xb14435, 0xff9583),
@@ -64,6 +70,13 @@ fn column() -> Div {
 }
 fn icon(name: IconName, size: f32, color: Rgba) -> Icon {
     Icon::new(name).with_size(px(size)).text_color(color)
+}
+
+fn move_arrow(to: TodoView) -> IconName {
+    match to {
+        TodoView::Personal => IconName::ArrowLeft,
+        TodoView::Work => IconName::ArrowRight,
+    }
 }
 
 fn key(label: &'static str, c: Colors) -> Div {
@@ -117,11 +130,110 @@ struct Rows {
     now: chrono::NaiveDateTime,
     narrow: bool,
     busy: bool,
-    open: usize,
     target: Option<usize>,
 }
 
 impl Todos {
+    fn titlebar(&self, window: &Window, c: Colors, cx: &Context<Self>) -> Div {
+        let drag_area = || {
+            div()
+                .flex_1()
+                .h_full()
+                .window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if event.click_count == 2 {
+                        window.zoom_window()
+                    } else {
+                        window.start_window_move()
+                    }
+                })
+        };
+        let bar = row().flex_none().h(px(48.)).child(drag_area());
+        let Some(store) = &self.store else { return bar };
+        let view = store.view();
+        let moving_across =
+            self.dragging.is_some() && self.side_drag(window.mouse_position()).is_some();
+        let thumb = self.motion.thumb(view);
+        const WIDTH: f32 = 105.;
+        let mut switcher = row()
+            .id("todo-view")
+            .role(Role::TabList)
+            .aria_label("Todo view")
+            .relative()
+            .flex_none()
+            .p(px(3.))
+            .rounded(px(11.))
+            .bg(c.track)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(3. + WIDTH * thumb))
+                    .w(px(WIDTH))
+                    .h(px(26.))
+                    .rounded(px(8.))
+                    .shadow_sm()
+                    .bg(c.thumb),
+            );
+        for (target, symbol, shortcut, weight) in [
+            (TodoView::Personal, IconName::House, "Meta+1", 1. - thumb),
+            (TodoView::Work, IconName::Briefcase, "Meta+2", thumb),
+        ] {
+            let dragging = target != view && moving_across;
+            let received = target != view && self.dragging.is_none() && self.transferred.is_some();
+            let color = if dragging || received {
+                c.tint
+            } else {
+                c.quiet.blend(c.tint.alpha(weight))
+            };
+            switcher =
+                switcher.child(
+                    row()
+                        .id(target.name())
+                        .role(Role::Tab)
+                        .aria_label(target.name())
+                        .aria_selected(target == view)
+                        .aria_keyshortcuts(shortcut)
+                        .cursor_pointer()
+                        .justify_center()
+                        .w(px(WIDTH))
+                        .h(px(26.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color)
+                        .when(target != view, |s| {
+                            s.hover(|s| s.text_color(c.ink))
+                                .drag_over::<Key>(move |s, _, _, _| {
+                                    s.bg(c.selected).border(px(1.5)).border_color(c.tint)
+                                })
+                                .on_drop(cx.listener(move |this, key: &Key, _, cx| {
+                                    if this.dragging.take() == Some(*key)
+                                        && this
+                                            .store
+                                            .as_ref()
+                                            .is_some_and(|store| store.view() != target)
+                                    {
+                                        this.transfer(*key, cx);
+                                    }
+                                }))
+                        })
+                        .when(dragging || received, |s| s.bg(c.selected))
+                        .child(icon(
+                            if received { IconName::Check } else { symbol },
+                            14.,
+                            color,
+                        ))
+                        .child(target.name())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_view(target, window, cx)
+                        })),
+                );
+        }
+        bar.child(switcher).child(drag_area())
+    }
+
     fn list_view(&self, window: &mut Window, cx: &mut Context<Self>, c: Colors) -> Div {
         let quick = self.draft.as_ref();
         let entering = quick.is_some_and(|draft| draft.has_title(cx));
@@ -143,13 +255,10 @@ impl Todos {
             now: Local::now().naive_local(),
             narrow,
             busy: entering,
-            open,
             target: self.drag_target(window, cx),
         };
         if quick.is_none() {
-            rows = rows.on_drop(cx.listener(|this, key: &Key, window, cx| {
-                this.drop_todo(*key, window, cx);
-            }));
+            rows = self.drop_area(rows, cx);
         }
         for i in self.motion.open_rows(&self.list) {
             rows = rows.child(self.task_row(i, &layout, true, c, cx));
@@ -269,6 +378,13 @@ impl Todos {
                 .on_action(cx.listener(|this, _: &MoveDown, _, cx| {
                     this.move_todo(this.list.step_path(1), cx);
                 }))
+                .on_action(cx.listener(|this, _: &TransferTodo, _, cx| {
+                    if let Some(i) = this.list.selected
+                        && this.dragging.is_none()
+                    {
+                        this.transfer(this.list.items[i].key, cx);
+                    }
+                }))
                 .on_action(cx.listener(|this, _: &CancelDrag, window, cx| {
                     this.dragging = None;
                     cx.stop_active_drag(window);
@@ -329,42 +445,41 @@ impl Todos {
                     )
                 }),
         );
-        let content = if self.list.items.is_empty() && quick.is_none() {
-            content.child(
-                column()
-                    .flex_1()
-                    .justify_center()
-                    .items_center()
-                    .gap(px(9.))
-                    .pb(px(40.))
-                    .child(
-                        row()
-                            .size(px(52.))
-                            .justify_center()
-                            .bg(c.selected)
-                            .rounded(px(15.))
-                            .child(icon(IconName::ListChecks, 27., c.tint)),
-                    )
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No todos yet"),
-                    )
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .text_size(px(13.))
-                            .text_color(c.quiet)
-                            .child("Press")
-                            .child(key("⌘N", c))
-                            .child("to add your first todo."),
-                    ),
-            )
+        let body = if self.list.items.is_empty() && quick.is_none() {
+            column()
+                .flex_1()
+                .justify_center()
+                .items_center()
+                .gap(px(9.))
+                .pb(px(40.))
+                .child(
+                    row()
+                        .size(px(52.))
+                        .justify_center()
+                        .bg(c.selected)
+                        .rounded(px(15.))
+                        .child(icon(IconName::ListChecks, 27., c.tint)),
+                )
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("No todos yet"),
+                )
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .text_size(px(13.))
+                        .text_color(c.quiet)
+                        .child("Press")
+                        .child(key("⌘N", c))
+                        .child("to add your first todo."),
+                )
         } else {
-            content.child(rows)
+            column().flex_1().min_h_0().child(rows)
         };
+        let content = content.child(self.motion.incoming(body));
         if quick.is_some() {
             content.child(self.quick_footer(entering, c, cx))
         } else {
@@ -407,7 +522,7 @@ impl Todos {
                 )
             })
             .when(!has_title && !self.list.history.is_empty(), |s| {
-                s.child(self.undo_button(c, cx))
+                s.child(self.undo_button(false, c, cx))
             })
     }
 
@@ -496,12 +611,8 @@ impl Todos {
         );
         let done = !open_section;
         let busy = layout.busy;
-        let can_move = self.draft.is_none()
-            && (if done {
-                self.list.items.len() - layout.open
-            } else {
-                layout.open + usize::from(finishing.is_some())
-            }) > 1;
+        // Even a lone todo can be dragged to the other view.
+        let can_move = self.draft.is_none();
         let title = div()
             .text_size(px(15.))
             .line_height(px(21.))
@@ -671,7 +782,7 @@ impl Todos {
             })
     }
 
-    fn undo_button(&self, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn undo_button(&self, compact: bool, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
         row()
             .id("undo")
             .role(Role::Button)
@@ -682,16 +793,19 @@ impl Todos {
             .text_color(c.tint)
             .child(icon(IconName::Undo2, 15., c.tint))
             .child("Undo")
-            .child(key("⌘Z", c))
+            .when(!compact, |s| s.child(key("⌘Z", c)))
             .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
     }
 
     fn list_footer(&self, narrow: bool, c: Colors, cx: &mut Context<Self>) -> Div {
         let mut footer = bar(c).when(!self.list.history.is_empty(), |s| {
-            s.child(self.undo_button(c, cx))
+            s.child(self.undo_button(narrow, c, cx))
         });
         if let Some(i) = self.list.selected {
             let done = self.list.items[i].todo.done;
+            let item_key = self.list.items[i].key;
+            let destination = self.store.as_ref().unwrap().view().other();
+            let label = format!("Move to {}", destination.name());
             footer = footer
                 .when(self.list.history.is_empty(), |s| {
                     s.child(
@@ -699,7 +813,7 @@ impl Todos {
                             .gap(px(5.))
                             .child(key("↑", c))
                             .child(key("↓", c))
-                            .child("Select"),
+                            .when(!narrow, |s| s.child("Select")),
                     )
                 })
                 .child(row().gap(px(5.)).child(key("Space", c)).child(if done {
@@ -710,6 +824,32 @@ impl Todos {
                 .child(
                     row()
                         .gap(px(12.))
+                        .child(
+                            row()
+                                .id("transfer")
+                                .role(Role::Button)
+                                .aria_label(label.clone())
+                                .aria_keyshortcuts("Meta+Shift+M")
+                                .cursor_pointer()
+                                .h(px(23.))
+                                .gap(px(5.))
+                                .hover(|s| s.text_color(c.tint))
+                                .child(icon(move_arrow(destination), 14., c.quiet))
+                                .child("Move")
+                                .tooltip(move |window, cx| {
+                                    let direction = if destination == TodoView::Work {
+                                        "right"
+                                    } else {
+                                        "left"
+                                    };
+                                    Tooltip::new(format!("{label} · Drag a todo {direction}"))
+                                        .action(&TransferTodo, Some("TodoList"))
+                                        .build(window, cx)
+                                })
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.transfer(item_key, cx)),
+                                ),
+                        )
                         .child(
                             row()
                                 .id("edit")
@@ -955,17 +1095,6 @@ impl Render for Todos {
         };
         self.motion.frame(selection, window, cx);
         let c = Colors::new(cx);
-        let titlebar = div()
-            .flex_none()
-            .h(px(43.))
-            .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 {
-                    window.zoom_window()
-                } else {
-                    window.start_window_move()
-                }
-            });
         let mut root = column()
             .size_full()
             .bg(c.paper)
@@ -973,7 +1102,13 @@ impl Render for Todos {
             .font_family(".SystemUIFont")
             .key_context("Todos")
             .on_action(|_: &Close, window, _| window.remove_window())
-            .child(titlebar);
+            .on_action(cx.listener(|this, _: &ShowPersonal, window, cx| {
+                this.switch_view(TodoView::Personal, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowWork, window, cx| {
+                this.switch_view(TodoView::Work, window, cx)
+            }))
+            .child(self.titlebar(window, c, cx));
         if let Some(error) = &self.load_error {
             return root.child(
                 column()
@@ -1001,16 +1136,6 @@ impl Render for Todos {
                     ),
             );
         }
-        if let Some(find) = &self.find {
-            return root.child(motion::entering(self.find_view(find, c, cx), "find-entry"));
-        }
-        root = root.on_action(cx.listener(|this, _: &SetDeadline, window, cx| {
-            if this.draft.is_some() {
-                this.show_details(true, window, cx);
-            } else {
-                this.edit(this.list.selected, true, window, cx);
-            }
-        }));
         let error = if self.draft_changed() {
             Some(
                 "This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.",
@@ -1028,6 +1153,16 @@ impl Render for Todos {
                     .child(error.to_owned()),
             );
         }
+        if let Some(find) = &self.find {
+            return root.child(motion::entering(self.find_view(find, c, cx), "find-entry"));
+        }
+        root = root.on_action(cx.listener(|this, _: &SetDeadline, window, cx| {
+            if this.draft.is_some() {
+                this.show_details(true, window, cx);
+            } else {
+                this.edit(this.list.selected, true, window, cx);
+            }
+        }));
         if let Some(draft) = &self.draft
             && !draft.quick
         {

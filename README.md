@@ -1,6 +1,44 @@
-# Todos for macOS
+# Todos for macOS and iOS
 
-Todos is a small Rust app built with GPUI. Press **⌘N** or click **New todo** to start Quick Add. Type a title and press **Return**. The field stays ready for the next todo. Press **Return** on an empty field or **Esc** to finish. **⌘Return** adds one todo and closes Quick Add.
+Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each device keeps its own lists. There is no automatic transfer or sync between devices.
+
+## Personal and Work
+
+Choose **Personal** or **Work** at the top of the window, or press **⌘1** or **⌘2**. Existing todos stay in Personal and Work starts empty. Todos reopens the last view you used.
+
+New todos, search results, completed items, counts and undo history belong to the selected view. Switching closes search. If you leave a title unfinished in Quick Add, it comes back when you return to that view during the same session. Turn on Reduce Motion in system settings to switch instantly.
+
+**To move a todo on Mac**, drag its title or grip **right for Work** or **left for Personal**. Keep the mouse button down while the ring fills for 0.45 seconds. Release when the preview turns purple, even if the pointer has gone past the window edge. Releasing early, dragging back to the starting point or pressing **Esc** cancels the move. Vertical drags reorder the list.
+
+You can still drag onto the other tab, including from search results. On a touchscreen, touch and hold the title first.
+
+- **Mac** — You can also select a todo and click **Move** or press **⇧⌘M**.
+- **iPhone and iPad** — Swipe right and tap **Move to Work** or **Move to Personal**.
+
+The destination shows a checkmark and the current list stays open. The todo goes to the end of its section with its notes, deadline and completion status intact. Open the destination to see the last todo you moved. To put it back in its original spot, use **Undo** in the list it came from. Close search first if it's open.
+
+## iPhone and iPad
+
+Tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry. **Details** keeps your title and lets you add a description and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
+
+Tap a circle to complete or reopen a todo. Tap the title to edit it, or swipe left to delete. Tap **Completed** to reveal finished todos. Search includes their titles and descriptions even when collapsed. Use the up/down arrows to show drag handles for reordering within each section. The curved arrow undoes saved changes until the app quits.
+
+### Build for iOS
+
+Use an Apple silicon Mac, Xcode 16 or newer with an iOS simulator runtime, and a recent stable Rust toolchain installed with rustup. The deployment target is iOS/iPadOS 17. From the repository root, run
+
+```sh
+rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+open ios/Todos.xcodeproj
+```
+
+Select the **Todos** scheme, pick an iPhone or iPad simulator, and press **⌘R**. Xcode runs [build-rust.sh](ios/build-rust.sh) to compile the Rust library with Cargo. For a physical device, choose your development team under **Signing & Capabilities** and set a unique bundle identifier if needed.
+
+The iOS database lives in the app container under `Library/Application Support/Todos/todos.sqlite3`. Run `./ios/test-store.sh` to check the Swift/Rust interface on the Mac. Use **⌘U** in Xcode for the simulator UI tests. Both use temporary databases.
+
+## Mac
+
+Press **⌘N** or click **New todo** to start Quick Add. Type a title and press **Return**. The field stays ready for the next todo. Press **Return** on an empty field or **Esc** to finish. **⌘Return** adds one todo and closes Quick Add.
 
 For more detail, click **Details** or press **Tab** to add a description, or press **⌘D** to set a deadline. Your title carries over. Select a saved todo to see its description. Double-click it or press **Return** to edit it.
 
@@ -8,11 +46,11 @@ Checking off a todo selects the next open one, or the previous one at the end of
 
 Press **⌘F** in the list or click the magnifying glass to search titles and descriptions, including collapsed completed todos. Use **↑** and **↓** to select a match. Press **Return** or click a result to show it in the list. **Esc** returns to where you were. Press **⌘F** again to replace the search text.
 
-Drag a todo by its title or the six dots on the right. A line shows where it will land. Hold near the top or bottom of the list to scroll, or press **Esc** to cancel. You can also select a todo and press **⌥↑** or **⌥↓** to move it one place. Moves stay within the open or completed section and the order is saved automatically.
+To reorder a list, drag a todo by its title or the six dots on the right. A line shows where it will land. Hold near the top or bottom of the list to scroll, or press **Esc** to cancel. You can also select a todo and press **⌥↑** or **⌥↓** to move it one place. Each section saves its own order automatically.
 
 Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline changes, completions, reopenings and deletions. Quick Add undoes typing first and can undo saved changes when the field is empty. Undo history lasts until you quit.
 
-## Keyboard shortcuts
+### Mac keyboard shortcuts
 
 | Key | In the list | In the editor |
 | --- | --- | --- |
@@ -20,6 +58,7 @@ Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline 
 | ⌘F | Find todos | |
 | ↑ / ↓ | Select a todo | Move through text |
 | ⌥↑ / ⌥↓ | Move the selected todo up or down | |
+| ⇧⌘M | Move the selected todo to the other list | |
 | Return | Edit the selected todo | Save from the title or deadline, or insert a line break in the description |
 | Space | Mark done or reopen | Type a space |
 | ⇧⌘C | Show or hide completed todos | |
@@ -32,7 +71,7 @@ Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline 
 
 ## Deadlines
 
-Press **⌘D** and type a date, time or short English phrase. The preview shows the local date and time that will be saved. It stays fixed until you change the deadline text. When you reopen a todo, the field shows the exact date and time.
+Press **⌘D** on Mac or tap the deadline field on iOS and type a date, time or short English phrase. The preview shows the local date and time that will be saved. It stays fixed until you change the deadline text. When you reopen a todo, the field shows the exact date and time.
 
 | What to type | How Todos reads it |
 | --- | --- |
@@ -53,9 +92,9 @@ Capitalization is optional. You can spell out numbers from one through twelve or
 
 Clear the field to remove the deadline. Due and overdue labels appear in the app only.
 
-## Data
+## Mac data
 
-Todos stores your list locally in `~/Library/Application Support/Todos/todos.sqlite3`. The first launch or command creates an empty database. If the database cannot be opened, press **⌘R** to retry.
+Todos stores both lists locally in `~/Library/Application Support/Todos/todos.sqlite3`. The first launch or command creates an empty database. If the database cannot be opened, press **⌘R** to retry.
 
 Each change commits in its own SQLite transaction. Other instances on this Mac can add todos concurrently. The window checks for changes every two seconds and when it regains focus. If a todo changes elsewhere while you're editing it, choose **Save as new** to keep your draft as a separate todo, or press **Esc** to see the latest list. Undo skips todos changed by another writer.
 
@@ -68,13 +107,17 @@ After building the app, run these commands from the project root to add a todo o
 ```sh
 target/release/todolist --add "Buy coffee"
 target/release/todolist --export-json > todos-export.json
+target/release/todolist --view work --add "Send the proposal"
+target/release/todolist --view work --export-json > work-export.json
 ```
 
-The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos. It omits deleted items, IDs and revision history.
+Commands default to Personal so existing scripts keep targeting the same list. Use `--view work` or `--view personal` before the command to choose a list explicitly. Commands leave the app's selected view unchanged.
+
+The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos from the chosen list. It omits deleted items, IDs and revision history.
 
 For a separate test list, set `TODOLIST_DATA_DIR` to a different folder when launching the executable.
 
-## Build and run
+## Build and run on Mac
 
 Use a Mac with a recent stable Rust toolchain and Xcode. GPUI compiles Metal shaders at runtime. Run `cargo run --locked` during development. For a locally signed Finder application, run the following from the project root.
 
@@ -83,7 +126,7 @@ Use a Mac with a recent stable Rust toolchain and Xcode. GPUI compiles Metal sha
 open target/release/Todos.app
 ```
 
-The bundle script uses Swift and AppKit only to draw the Dock icon at build time. The app itself uses Rust, GPUI and GPUI Component. The bundled Lucide icons are covered by [their license](packaging/LICENSE-LUCIDE).
+The bundle script uses Swift and AppKit to draw the Dock icon at build time. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from the same artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
 
 ## Checks
 

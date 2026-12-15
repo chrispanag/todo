@@ -4,18 +4,23 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+ios = []
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
-gpui-component = "1.0.0"
-gpui-kit-assets = "1.0.0"
 regex = "1"
 rusqlite = { version = "0.44.0", features = ["bundled", "uuid"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "1.0.0"
+gpui-kit-assets = "1.0.0"
 
 [dev-dependencies]
 tempfile = "3"

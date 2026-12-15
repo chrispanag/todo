@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub(crate) struct Find {
     field: Entity<InputState>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
     pub(super) results: SearchResults,
 }
 
@@ -190,7 +190,10 @@ impl Todos {
                     .when(active, |s| s.aria_active_descendant())
                     .map(|s| self.motion.highlight(id, s, c))
                     .when(!active, |s| s.hover(|s| s.bg(c.wash)))
-                    .cursor_pointer()
+                    .map(|s| self.draggable(s, self.list.items[hit.index].key, cx))
+                    .when(self.dragging.is_some_and(|key| key.id == id), |s| {
+                        s.opacity(0.4)
+                    })
                     .flex_none()
                     .rounded(px(9.))
                     .px(px(12.))
@@ -264,10 +267,14 @@ impl Todos {
             }))
             .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
                 cx.stop_propagation();
-                this.close_find(None, window, cx);
+                if this.dragging.take().is_some() {
+                    cx.stop_active_drag(window);
+                } else {
+                    this.close_find(None, window, cx);
+                }
             }))
             .child(header)
-            .child(rows)
+            .child(self.drop_area(rows, cx))
             .child(footer)
     }
 }

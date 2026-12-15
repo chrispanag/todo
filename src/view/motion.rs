@@ -6,6 +6,21 @@ use uuid::Uuid;
 
 const ADD_MS: f32 = 260.;
 const CHECK_MS: f32 = 370.;
+const SWITCH_MS: f32 = 230.;
+
+#[derive(Clone, Copy)]
+struct Switch {
+    start: Instant,
+    from: f32,
+    to: f32,
+}
+
+impl Switch {
+    fn position(self, now: Instant) -> f32 {
+        let t = ease_out_cubic(ramp(elapsed(now, self.start), 0., SWITCH_MS));
+        self.from + (self.to - self.from) * t
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Cue {
@@ -27,6 +42,7 @@ pub(crate) struct Motion {
     previous: Option<Uuid>,
     focus_changed: Option<Instant>,
     expanded: Option<Instant>,
+    switching: Option<Switch>,
 }
 
 fn ramp(ms: f32, from: f32, to: f32) -> f32 {
@@ -50,7 +66,36 @@ impl Motion {
             previous: None,
             focus_changed: None,
             expanded: None,
+            switching: None,
         }
+    }
+
+    pub(crate) fn switch_view(&mut self, view: TodoView, now: Instant, reduced: bool) {
+        let to = f32::from(view == TodoView::Work);
+        // Reverse from the thumb's current position on a rapid second click.
+        let from = self.switching.map_or(1. - to, |s| s.position(now));
+        *self = Self::new(now);
+        if !reduced {
+            self.switching = Some(Switch {
+                start: now,
+                from,
+                to,
+            });
+        }
+    }
+
+    pub(super) fn thumb(&self, view: TodoView) -> f32 {
+        self.switching
+            .map_or(f32::from(view == TodoView::Work), |s| s.position(self.now))
+    }
+
+    pub(super) fn incoming(&self, body: Div) -> Div {
+        let Some(s) = self.switching else { return body };
+        let t = elapsed(self.now, s.start) / SWITCH_MS;
+        let remaining = 1. - ease_out_cubic(t);
+        body.relative()
+            .left(px((2. * s.to - 1.) * 18. * remaining))
+            .opacity(0.15 + 0.85 * smooth(t))
     }
 
     pub(crate) fn settle(&mut self) {
@@ -129,7 +174,13 @@ impl Motion {
         self.expanded = self
             .expanded
             .filter(|start| !reduced && elapsed(now, *start) < 135.);
-        !self.cues.is_empty() || self.focus_changed.is_some() || self.expanded.is_some()
+        self.switching = self
+            .switching
+            .filter(|s| !reduced && elapsed(now, s.start) < SWITCH_MS);
+        !self.cues.is_empty()
+            || self.focus_changed.is_some()
+            || self.expanded.is_some()
+            || self.switching.is_some()
     }
 
     pub(super) fn frame(&mut self, selection: Option<Uuid>, window: &Window, cx: &App) {
@@ -377,6 +428,27 @@ mod tests {
                 selected: true,
             },
         }
+    }
+
+    #[test]
+    fn switching_reverses_smoothly_and_drops_the_old_lists_feedback() {
+        let start = Instant::now();
+        let mut motion = Motion::new(start);
+        motion.cues.push(finishing(Uuid::new_v4(), start));
+        motion.switch_view(TodoView::Work, start, false);
+        assert_eq!(motion.extra_rows(), 0);
+        assert_eq!(motion.thumb(TodoView::Work), 0.);
+        let mid = start + Duration::from_millis(100);
+        assert!(motion.sample(mid, None, false));
+        let position = motion.thumb(TodoView::Work);
+        assert!(position > 0. && position < 1.);
+        motion.switch_view(TodoView::Personal, mid, false);
+        assert_eq!(motion.thumb(TodoView::Personal), position);
+        assert!(!motion.sample(mid + Duration::from_millis(250), None, false));
+        assert_eq!(motion.thumb(TodoView::Personal), 0.);
+        motion.switch_view(TodoView::Work, mid + Duration::from_millis(300), true);
+        assert_eq!(motion.thumb(TodoView::Work), 1.);
+        assert!(motion.switching.is_none());
     }
 
     #[test]
