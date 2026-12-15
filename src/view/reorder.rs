@@ -44,6 +44,7 @@ impl Todos {
             .on_drag(key, move |key, offset, _, cx| {
                 let title = view
                     .update(cx, |this, cx| {
+                        this.motion.settle();
                         this.dragging = Some(*key);
                         cx.notify();
                         this.list
