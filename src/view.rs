@@ -1,8 +1,10 @@
+mod about;
 mod find;
 mod motion;
 mod reorder;
 mod subtasks;
 
+pub(crate) use about::show_about;
 pub(crate) use find::Find;
 pub(crate) use motion::Motion;
 pub(crate) use reorder::DragHold;

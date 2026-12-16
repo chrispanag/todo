@@ -1,4 +1,4 @@
-// Render the macOS icon set, or the full-bleed iOS icon with --ios.
+// Render the macOS icon set, the About window icon or the full-bleed iOS icon.
 import AppKit
 
 func render(_ pixels: Int, ios: Bool = false) -> Data {
@@ -53,6 +53,11 @@ func render(_ pixels: Int, ios: Bool = false) -> Data {
     NSColor.white.setStroke()
     tick.stroke()
     return bitmap.representation(using: .png, properties: [:])!
+}
+
+if CommandLine.arguments.dropFirst().first == "--about" {
+    try render(256).write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+    exit(0)
 }
 
 if CommandLine.arguments.contains("--ios") {

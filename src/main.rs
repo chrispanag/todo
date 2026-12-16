@@ -21,6 +21,7 @@ use todolist::{
 actions!(
     todos,
     [
+        AboutTodos,
         Quit,
         Close,
         NewTodo,
@@ -114,12 +115,6 @@ fn main() -> anyhow::Result<()> {
     gpui_platform::application().with_assets(Icons).run(|cx| {
         gpui_component::init(cx);
         setup_shortcuts(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
         let bounds = Bounds::centered(None, size(px(560.), px(510.)), cx);
         cx.open_window(
             WindowOptions {
@@ -133,6 +128,13 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             |window, cx| {
+                let main_window = window.window_handle().window_id();
+                cx.on_window_closed(move |cx, closed| {
+                    if closed == main_window {
+                        cx.quit();
+                    }
+                })
+                .detach();
                 let app = cx.new(|cx| Todos::new(window, cx));
                 cx.new(|cx| Root::new(app, window, cx))
             },
@@ -148,6 +150,7 @@ fn setup_shortcuts(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", Close, None),
+        KeyBinding::new("escape", Close, Some("AboutTodos")),
         KeyBinding::new("cmd-n", NewTodo, list),
         KeyBinding::new("cmd-f", input::Search, list),
         KeyBinding::new("enter", EditTodo, list),
@@ -166,9 +169,14 @@ fn setup_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-2", ShowWork, Some("Todos")),
         KeyBinding::new("cmd-r", Retry, Some("LoadError")),
     ]);
+    cx.on_action(|_: &AboutTodos, cx| cx.defer(view::show_about));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([
-        Menu::new("Todos").items([MenuItem::action("Quit Todos", Quit)]),
+        Menu::new("Todos").items([
+            MenuItem::action("About Todos", AboutTodos),
+            MenuItem::separator(),
+            MenuItem::action("Quit Todos", Quit),
+        ]),
         Menu::new("File").items([
             MenuItem::action("New Todo", NewTodo),
             MenuItem::action("Edit Todo", EditTodo),

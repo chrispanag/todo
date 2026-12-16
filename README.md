@@ -48,6 +48,8 @@ The iOS database lives in the app container under `Library/Application Support/T
 
 ## Mac
 
+Choose **Todos → About Todos** to see the app icon, version, build number and acknowledgements. Press **⌘W** or **Esc** to close the About window.
+
 Press **⌘N** or click **New todo** to start Quick Add. Type a title and press **Return**. The field stays ready for the next todo. Press **Return** on an empty field or **Esc** to finish. **⌘Return** adds one todo and closes Quick Add.
 
 For more detail, click **Details** or press **Tab** to add a description, or press **⌘D** to set a deadline. Your title carries over. Select a saved todo to see its description. Double-click it or press **Return** to edit it.
@@ -136,7 +138,7 @@ Use a Mac with a recent stable Rust toolchain and Xcode. GPUI compiles Metal sha
 open target/release/Todos.app
 ```
 
-The bundle script uses Swift and AppKit to draw the Dock icon at build time. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from the same artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
+The Mac build reads the version and build number from [packaging/Info.plist](packaging/Info.plist). The About window and Dock use the same icon artwork, rendered with Swift and AppKit. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from that artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
 
 ## Checks
 
