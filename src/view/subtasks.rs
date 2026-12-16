@@ -55,7 +55,7 @@ impl Todos {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let child = &mut this.draft.as_mut().unwrap().children[i];
                                 child.done = !child.done;
-                                cx.notify();
+                                this.protect_draft(cx);
                             })),
                     )
                     .child(
@@ -93,7 +93,7 @@ impl Todos {
                                 let draft = this.draft.as_mut().unwrap();
                                 draft.children.remove(i);
                                 draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
-                                cx.notify();
+                                this.protect_draft(cx);
                             })),
                     ),
             );

@@ -13,8 +13,10 @@ use gpui_component::{
     input::{self, InputEvent, InputState, TextareaState},
 };
 use std::time::Duration;
+#[cfg(test)]
+use todolist::model::Record;
 use todolist::{
-    model::{self, Deadline, Key, List, Record, Subtask, Todo, TodoView},
+    model::{self, Deadline, DraftOrigin, Key, List, Subtask, Todo, TodoDraft, TodoView},
     storage::Store,
 };
 
@@ -210,7 +212,7 @@ impl ChildInput {
                 .placeholder("Subtask title")
                 .default_value(item.title.clone())
         });
-        cx.subscribe(&title, |_, _, _: &InputEvent, cx| cx.notify())
+        cx.subscribe(&title, |this, _, event, cx| this.input_event(event, cx))
             .detach();
         Self {
             id: item.id,
@@ -221,12 +223,14 @@ impl ChildInput {
 }
 
 struct Draft {
-    original_children: Vec<Subtask>,
     children: Vec<ChildInput>,
     new_child: Entity<InputState>,
     child_scroll: ScrollHandle,
     promote: bool,
-    original: Option<Record>,
+    original: Option<DraftOrigin>,
+    protection_error: Option<String>,
+    // Two instances can leave both an edit and a new todo in one list.
+    queued: Option<TodoDraft>,
     quick: bool,
     title: Entity<InputState>,
     notes: Entity<TextareaState>,
@@ -235,6 +239,28 @@ struct Draft {
 }
 
 impl Draft {
+    fn snapshot(&self, cx: &App) -> TodoDraft {
+        TodoDraft {
+            original: self.original.clone(),
+            quick: self.quick,
+            title: self.title.read(cx).value().to_string(),
+            description: self.notes.read(cx).value().to_string(),
+            deadline: self.deadline.read(cx).value().to_string(),
+            resolved: self.resolved_deadline.ok().flatten().map(Deadline::input),
+            promote: self.promote,
+            subtasks: self
+                .children
+                .iter()
+                .map(|child| Subtask {
+                    id: child.id,
+                    title: child.title.read(cx).value().to_string(),
+                    done: child.done,
+                })
+                .collect(),
+            new_subtask: self.new_child.read(cx).value().to_string(),
+        }
+    }
+
     fn description_rows(window: &Window) -> usize {
         // Keep room for a checklist row, the add field and the deadline preview.
         let extra = (window.viewport_size().height - px(395.)) / px(28.);
@@ -318,7 +344,7 @@ impl Todos {
             load_error: None,
             save_error: None,
         };
-        todos.reload(cx);
+        todos.reload(window, cx);
         cx.observe_window_activation(window, |this, _, cx| {
             this.refresh(cx);
             cx.notify();
@@ -353,12 +379,16 @@ impl Todos {
         todos
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        match Store::local().and_then(|mut store| Ok((store.load()?, store))) {
-            Ok((items, store)) => {
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match Store::local().and_then(|mut store| {
+            let drafts = store.load_drafts(store.view())?;
+            Ok((store.load()?, store, drafts))
+        }) {
+            Ok((items, store, drafts)) => {
                 self.store = Some(store);
                 self.list = List::new(items);
                 self.load_error = None;
+                self.restore_drafts(drafts, window, cx);
             }
             Err(error) => self.load_error = Some(format!("{error:#}")),
         }
@@ -370,8 +400,17 @@ impl Todos {
         if view == store.view() {
             return;
         }
-        let arrival = match store.switch_view(view, &mut self.list, &mut self.other_list) {
-            Ok(arrival) => arrival,
+        let switched = (|| -> anyhow::Result<_> {
+            let restore = if self.other_draft.is_none() {
+                store.load_drafts(view)?
+            } else {
+                Vec::new()
+            };
+            let arrival = store.switch_view(view, &mut self.list, &mut self.other_list)?;
+            Ok((arrival, restore))
+        })();
+        let (arrival, restore) = match switched {
+            Ok(result) => result,
             Err(error) => {
                 self.save_error = Some(format!("Couldn't switch lists. {error:#}"));
                 cx.notify();
@@ -389,13 +428,13 @@ impl Todos {
         self.draft
             .take_if(|draft| draft.quick && !draft.has_title(cx));
         std::mem::swap(&mut self.draft, &mut self.other_draft);
+        self.motion
+            .switch_view(view, cx.background_executor().now(), cx.reduce_motion());
         if let Some(draft) = &self.draft {
             draft.title.read(cx).focus_handle(cx).focus(window, cx);
         } else {
-            self.focus.focus(window, cx);
+            self.restore_drafts(restore, window, cx);
         }
-        self.motion
-            .switch_view(view, cx.background_executor().now(), cx.reduce_motion());
         if let Some(id) = arrival
             && self.draft.is_none()
         {
@@ -407,6 +446,13 @@ impl Todos {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.protection_error.is_some())
+        {
+            self.protect_draft(cx);
+        }
         let Some(store) = &mut self.store else { return };
         match store.refresh_if_changed(&mut self.list) {
             Ok(false) => return,
@@ -425,12 +471,44 @@ impl Todos {
         let Some(draft) = &self.draft else {
             return false;
         };
-        draft.original.as_ref().is_some_and(|old| {
-            self.list
-                .index(old.key.id)
-                .is_none_or(|i| self.list.items[i].key != old.key)
-                || self.list.subtasks(old.key.id) != draft.original_children
-        })
+        draft
+            .original
+            .as_ref()
+            .is_some_and(|old| old.unchanged(&self.list).is_none())
+    }
+
+    fn input_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Change) {
+            self.protect_draft(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn protect_draft(&mut self, cx: &mut Context<Self>) {
+        let (Some(draft), Some(store)) = (&mut self.draft, &mut self.store) else {
+            return;
+        };
+        draft.protection_error = store
+            .protect_draft(&self.list, &draft.snapshot(cx))
+            .err()
+            .map(|e| format!("Couldn’t protect this draft. {e:#}"));
+        cx.notify();
+    }
+
+    fn restore_drafts(
+        &mut self,
+        drafts: Vec<TodoDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut drafts = drafts.into_iter();
+        if let Some(first) = drafts.next() {
+            self.open_editor(first, false, false, window, cx);
+            self.draft.as_mut().unwrap().queued = drafts.next();
+        } else {
+            self.focus.focus(window, cx);
+        }
     }
 
     fn edit(
@@ -440,11 +518,28 @@ impl Todos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let original = index.map(|i| self.list.items[i].clone());
-        let item = original
-            .as_ref()
-            .map(|r| r.todo.clone())
-            .unwrap_or_default();
+        let item = match index {
+            Some(i) => TodoDraft::edit(&self.list, &self.list.items[i]),
+            None => TodoDraft {
+                quick: !deadline,
+                ..TodoDraft::default()
+            },
+        };
+        self.open_editor(item, deadline, index.is_some(), window, cx);
+    }
+
+    fn open_editor(
+        &mut self,
+        item: TodoDraft,
+        deadline: bool,
+        select_title: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(original) = &item.original {
+            self.list.select_result(original.id);
+        }
+        let resolved_deadline = item.preview(Local::now().naive_local());
         let title = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Todo title")
@@ -468,9 +563,18 @@ impl Todos {
         let due = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Add a deadline")
-                .default_value(item.deadline.map(Deadline::input).unwrap_or_default())
+                .default_value(item.deadline)
         });
-        cx.subscribe(&title, |_, _, _: &InputEvent, cx| cx.notify())
+        let new_child = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add a subtask")
+                .default_value(item.new_subtask)
+        });
+        for field in [&title, &new_child] {
+            cx.subscribe(field, |this, _, event, cx| this.input_event(event, cx))
+                .detach();
+        }
+        cx.subscribe(&notes, |this, _, event, cx| this.input_event(event, cx))
             .detach();
         cx.subscribe(&due, |this, field, event: &InputEvent, cx| {
             // Resolve once per edit so the preview and save agree across clock ticks.
@@ -480,38 +584,38 @@ impl Todos {
                 draft.resolved_deadline =
                     Deadline::parse(&field.read(cx).value(), Local::now().naive_local());
             }
-            cx.notify();
+            this.input_event(event, cx);
         })
         .detach();
-        let original_children = original
-            .as_ref()
-            .map(|r| self.list.subtasks(r.key.id))
-            .unwrap_or_default();
-        let children = original_children
+        let children = item
+            .subtasks
             .iter()
             .map(|s| ChildInput::new(s, window, cx))
             .collect();
-        let new_child = cx.new(|cx| InputState::new(window, cx).placeholder("Add a subtask"));
         let draft = Draft {
-            original_children,
             children,
             new_child,
             child_scroll: ScrollHandle::new(),
-            promote: false,
-            original,
-            quick: index.is_none() && !deadline,
+            promote: item.promote,
+            original: item.original,
+            protection_error: None,
+            queued: None,
+            quick: item.quick,
             title,
             notes,
             deadline: due,
-            resolved_deadline: Ok(item.deadline),
+            resolved_deadline,
         };
         if deadline {
             draft.focus_deadline(window, cx);
         } else {
             draft.title.update(cx, |input, cx| {
                 input.focus(window, cx);
-                if index.is_some() {
+                if select_title {
                     input.select_all(window, cx);
+                } else {
+                    let end = input.text().len();
+                    input.set_selections(vec![(end..end, false)], cx);
                 }
             });
         }
@@ -528,14 +632,27 @@ impl Todos {
         } else {
             draft.notes.read(cx).focus_handle(cx).focus(window, cx);
         }
-        cx.notify();
+        self.protect_draft(cx);
     }
 
     fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft = None;
+        if let (Some(store), Some(draft)) = (&mut self.store, &self.draft)
+            && let Err(error) = store.discard_draft(draft.original.is_some())
+        {
+            self.write_failed(error, cx);
+            return;
+        }
+        self.finish_editor(window, cx);
+    }
+
+    fn finish_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_error = None;
-        self.focus.focus(window, cx);
-        self.reveal(cx);
+        if let Some(queued) = self.draft.take().and_then(|draft| draft.queued) {
+            self.open_editor(queued, false, false, window, cx);
+        } else {
+            self.focus.focus(window, cx);
+            self.reveal(cx);
+        }
     }
 
     fn add_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -554,17 +671,24 @@ impl Todos {
                 .update(cx, |field, cx| field.set_value("", window, cx));
         }
         draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
+        self.protect_draft(cx);
     }
 
-    fn save_draft(&mut self, keep_adding: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_draft(
+        &mut self,
+        keep_adding: bool,
+        as_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // A conflicted edit may only be copied by explicitly choosing Save as new.
-        if self.draft_changed() {
+        if self.draft_changed() && !as_new {
             return;
         }
-        let Some(draft) = &self.draft else { return };
-        let title = draft.title.read(cx).value().trim().to_owned();
-        if title.is_empty() {
+        let (Some(draft), Some(store)) = (&mut self.draft, &mut self.store) else {
+            return;
+        };
+        if !draft.has_title(cx) {
             if draft.quick {
                 self.close_editor(window, cx);
             } else {
@@ -572,105 +696,42 @@ impl Todos {
             }
             return;
         }
-        let Ok(deadline) = draft.resolved_deadline else {
+        if draft.resolved_deadline.is_err() {
             draft.focus_deadline(window, cx);
             return;
-        };
-        let original = draft.original.as_ref();
-        let todo = Todo {
-            parent: original
-                .and_then(|r| r.todo.parent)
-                .filter(|_| !draft.promote),
-            title,
-            deadline,
-            description: draft.notes.read(cx).value().trim().to_owned(),
-            done: original.is_some_and(|r| r.todo.done),
-        };
-        let key = original.map(|r| r.key);
-        if !draft.quick {
-            let mut children = Vec::new();
-            for child in &draft.children {
-                let title = child.title.read(cx).value().trim().to_owned();
-                if title.is_empty() {
-                    child.title.read(cx).focus_handle(cx).focus(window, cx);
-                    draft.child_scroll.scroll_to_item(children.len());
-                    return;
-                }
-                children.push(Subtask {
-                    id: child.id.filter(|_| original.is_some()),
-                    title,
-                    done: child.done,
-                });
-            }
-            let pending = draft.new_child.read(cx).value().trim().to_owned();
-            if !pending.is_empty() {
-                children.push(Subtask {
-                    id: None,
-                    title: pending,
-                    done: false,
-                });
-            }
-            if self.save_details(key, Some(todo), &children, cx) {
-                self.close_editor(window, cx);
-            }
-        } else if self.commit(key, Some(todo), cx) {
-            if keep_adding {
-                self.draft.as_ref().unwrap().title.update(cx, |field, cx| {
-                    field.set_value("", window, cx);
-                    field.focus(window, cx);
-                });
-            } else {
-                self.close_editor(window, cx);
+        }
+        for (i, child) in draft.children.iter().enumerate() {
+            if child.title.read(cx).value().trim().is_empty() {
+                child.title.read(cx).focus_handle(cx).focus(window, cx);
+                draft.child_scroll.scroll_to_item(i);
+                return;
             }
         }
-    }
-
-    fn save_details(
-        &mut self,
-        key: Option<Key>,
-        value: Option<Todo>,
-        children: &[Subtask],
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(store) = &mut self.store else {
-            return false;
-        };
-        match store.save_details(&mut self.list, key, value, children) {
-            Ok(()) => {
-                self.motion.settle();
-                self.save_error = None;
-                self.reveal(cx);
-                true
-            }
-            Err(error) => {
-                self.write_failed(error, cx);
-                false
-            }
+        if let Err(error) = store.save_draft(
+            &mut self.list,
+            &draft.snapshot(cx),
+            as_new,
+            Local::now().naive_local(),
+        ) {
+            self.write_failed(error, cx);
+            return;
         }
-    }
-
-    fn commit(
-        &mut self,
-        expected: Option<Key>,
-        value: Option<Todo>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(store) = &mut self.store else {
-            return false;
-        };
-        match store.write(expected, value.as_ref()) {
-            Ok(key) => {
-                self.motion
-                    .written(&self.list, &self.scroll, key, value.as_ref(), cx);
-                self.list.apply(key, value);
-                self.save_error = None;
-                self.reveal(cx);
-                true
-            }
-            Err(error) => {
-                self.write_failed(error, cx);
-                false
-            }
+        self.save_error = None;
+        if draft.quick {
+            self.motion
+                .animate_add(self.list.selected_id().unwrap(), cx);
+        } else {
+            self.motion.settle();
+        }
+        if keep_adding && draft.quick {
+            draft.protection_error = None;
+            draft.title.update(cx, |field, cx| {
+                field.set_value("", window, cx);
+                field.focus(window, cx);
+            });
+            self.reveal(cx);
+        } else {
+            self.finish_editor(window, cx);
         }
     }
 
@@ -742,15 +803,33 @@ impl Todos {
     }
 
     fn toggle(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(store) = &mut self.store else { return };
         let item = &self.list.items[i];
         let mut todo = item.todo.clone();
         todo.done = !todo.done;
-        self.commit(Some(item.key), Some(todo), cx);
+        match store.write(Some(item.key), Some(&todo)) {
+            Ok(key) => {
+                self.motion.toggled(&self.list, &self.scroll, i, cx);
+                self.list.apply(key, Some(todo));
+                self.save_error = None;
+                self.reveal(cx);
+            }
+            Err(error) => self.write_failed(error, cx),
+        }
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
-        if let Some(i) = self.list.selected {
-            self.save_details(Some(self.list.items[i].key), None, &[], cx);
+        let (Some(store), Some(i)) = (&mut self.store, self.list.selected) else {
+            return;
+        };
+        let key = self.list.items[i].key;
+        match store.save_details(&mut self.list, Some(key), None, &[]) {
+            Ok(()) => {
+                self.motion.settle();
+                self.save_error = None;
+                self.reveal(cx);
+            }
+            Err(error) => self.write_failed(error, cx),
         }
     }
 

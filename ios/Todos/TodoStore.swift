@@ -20,6 +20,7 @@ struct Subtask: Codable, Equatable {
 
 struct Todo: Identifiable, Decodable, Equatable {
     let id: UUID
+    let revision: Int64
     let title: String
     let description: String
     let done: Bool
@@ -28,6 +29,58 @@ struct Todo: Identifiable, Decodable, Equatable {
     let depth: Int
     let completedSection: Bool
     let subtasks: [Subtask]
+}
+
+// Mirrors TodoDraft in Rust. SwiftUI row identities are local to the editor.
+struct Draft: Identifiable, Codable, Equatable {
+    struct Original: Codable, Equatable {
+        let id: UUID
+        let revision: Int64
+        let parent: UUID?
+        let subtasks: [Subtask]
+    }
+
+    struct Child: Identifiable, Codable, Equatable {
+        let id = UUID()
+        var value: Subtask
+
+        init(value: Subtask) { self.value = value }
+        init(from decoder: Decoder) throws { value = try Subtask(from: decoder) }
+        func encode(to encoder: Encoder) throws { try value.encode(to: encoder) }
+    }
+
+    let id = UUID()
+    let original: Original?
+    let quick: Bool
+    var title: String
+    var description: String
+    var deadline: String
+    var resolved: String?
+    var promote = false
+    var subtasks: [Child]
+    var newSubtask = ""
+
+    private enum CodingKeys: CodingKey {
+        case original, quick, title, description, deadline, resolved, promote, subtasks, newSubtask
+    }
+
+    init(original todo: Todo? = nil, title: String = "", quick: Bool = false) {
+        original = todo.map {
+            Original(id: $0.id, revision: $0.revision, parent: $0.parent, subtasks: $0.subtasks)
+        }
+        self.quick = quick
+        self.title = todo?.title ?? title
+        description = todo?.description ?? ""
+        deadline = todo?.deadline?.input ?? ""
+        resolved = todo?.deadline?.input
+        subtasks = todo?.subtasks.map { Child(value: $0) } ?? []
+    }
+
+    func conflicts(with items: [Todo]) -> Bool {
+        guard let original else { return false }
+        let item = items.first { $0.id == original.id }
+        return item?.revision != original.revision || item?.subtasks != original.subtasks
+    }
 }
 
 enum TodoView: String, Codable, CaseIterable {
@@ -48,8 +101,10 @@ enum Action: Encodable {
     case read
     case switchView(view: TodoView)
     case preview(input: String)
-    case save(id: UUID?, title: String, description: String, deadline: String?,
-              subtasks: [Subtask]? = nil, promote: Bool = false)
+    case drafts
+    case protect(draft: Draft)
+    case discard(editing: Bool)
+    case save(draft: Draft, asNew: Bool = false)
     case nest(id: UUID, parent: UUID)
     case toggle(id: UUID)
     case delete(id: UUID)
@@ -138,6 +193,38 @@ final class TodoStore {
         guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         guard let session else { throw StoreError(message: "Couldn’t open Todos.") }
         return try session.run(.preview(input: input), query: "")
+    }
+
+    func drafts() -> [Draft] {
+        guard let session else { return [] }
+        do {
+            return try session.run(.drafts, query: "")
+        } catch {
+            saveError = error.localizedDescription
+            return []
+        }
+    }
+
+    // Typing shouldn't rebuild the list or change selection, search or undo.
+    @discardableResult
+    func protect(_ draft: Draft) -> Bool {
+        updateDraft(.protect(draft: draft))
+    }
+
+    func discard(editing: Bool) -> Bool {
+        updateDraft(.discard(editing: editing))
+    }
+
+    private func updateDraft(_ action: Action) -> Bool {
+        guard let session else { return false }
+        do {
+            let saved: Bool = try session.run(action, query: "")
+            saveError = nil
+            return saved
+        } catch {
+            saveError = error.localizedDescription
+            return false
+        }
     }
 
     @discardableResult

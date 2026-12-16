@@ -86,7 +86,6 @@ struct TodosView: View {
     @State private var searching = false
     @State private var adding = false
     @State private var title = ""
-    @State private var otherTitle = ""
     @State private var dropTarget: TodoView?
     @State private var subtaskTarget: UUID?
     @State private var movedID: UUID?
@@ -109,6 +108,13 @@ struct TodosView: View {
                 }
             } else {
                 content
+                    .onChange(of: store.snapshot.view, initial: true) { _, _ in
+                        let drafts = store.drafts()
+                        title = drafts.first(where: { $0.quick })?.title ?? ""
+                        adding = !title.isEmpty
+                        editor = drafts.first(where: { !$0.quick })
+                        focus = adding && editor == nil ? .title : nil
+                    }
             }
         }
         .frame(maxWidth: 720)
@@ -218,15 +224,14 @@ struct TodosView: View {
     }
 
     private func switchView(to view: TodoView) {
-        guard view != store.snapshot.view, editor == nil, store.perform(.switchView(view: view)) else { return }
+        guard view != store.snapshot.view, editor == nil,
+              !adding || store.protect(quickDraft),
+              store.perform(.switchView(view: view)) else { return }
         searching = false
         movedID = nil
         dropTarget = nil
         editMode = .inactive
         swap(&completedExpanded, &otherCompletedExpanded)
-        swap(&title, &otherTitle)
-        adding = !title.isEmpty
-        focus = adding ? .title : nil
     }
 
     @discardableResult
@@ -538,7 +543,13 @@ struct TodosView: View {
         VStack(spacing: 4) {
             HStack(spacing: 10) {
                 Image(systemName: "circle").font(.title2).foregroundStyle(Color.iris)
-                TextField("Todo title", text: $title)
+                TextField("Todo title", text: Binding(
+                    get: { title },
+                    set: { value in
+                        title = value
+                        store.protect(quickDraft)
+                    }
+                ))
                     .focused($focus, equals: .title)
                     .onSubmit { add(another: true) }
                 Button {
@@ -556,11 +567,15 @@ struct TodosView: View {
             .frame(minHeight: 54)
             .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.iris, lineWidth: 1.5))
             HStack(spacing: 16) {
-                Button(trimmedTitle.isEmpty ? "Done" : "Cancel") { finishAdding() }
+                Button(trimmedTitle.isEmpty ? "Done" : "Cancel") { cancelAdding() }
                     .foregroundStyle(.secondary)
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Details", systemImage: "text.alignleft") { editor = Draft(title: title) }
+                Button("Details", systemImage: "text.alignleft") {
+                    let draft = Draft(title: title)
+                    store.protect(draft)
+                    editor = draft
+                }
                 if !trimmedTitle.isEmpty {
                     Button("Add & close") { add(another: false) }
                         .fontWeight(.semibold)
@@ -579,15 +594,21 @@ struct TodosView: View {
         title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var quickDraft: Draft { Draft(title: title, quick: true) }
+
     private func add(another: Bool) {
-        guard !trimmedTitle.isEmpty else { finishAdding(); return }
-        guard store.perform(.save(id: nil, title: title, description: "", deadline: nil)) else { return }
+        guard !trimmedTitle.isEmpty else { cancelAdding(); return }
+        guard store.perform(.save(draft: quickDraft)) else { return }
         if another {
             title = ""
             Task { @MainActor in focus = .title }
         } else {
             finishAdding()
         }
+    }
+
+    private func cancelAdding() {
+        if store.discard(editing: false) { finishAdding() }
     }
 
     private func finishAdding() {

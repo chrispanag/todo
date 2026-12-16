@@ -6,7 +6,7 @@ Todos uses the same Rust code for SQLite storage, undo, search and deadlines on 
 
 Choose **Personal** or **Work** at the top of the window, or press **⌘1** or **⌘2**. Existing todos stay in Personal and Work starts empty. Todos reopens the last view you used.
 
-New todos, search results, completed items, counts and undo history belong to the selected view. Switching closes search. If you leave a title unfinished in Quick Add, it comes back when you return to that view during the same session. Turn on Reduce Motion in system settings to switch instantly.
+New todos, search results, completed items, counts and undo history belong to the selected view. Switching closes search. Turn on Reduce Motion in system settings to switch instantly.
 
 **To move a todo on Mac**, drag its title or grip **right for Work** or **left for Personal**. Keep the mouse button down while the ring fills for 0.45 seconds. Release when the preview turns purple, even if the pointer has gone past the window edge. Releasing early, dragging back to the starting point or pressing **Esc** cancels the move.
 
@@ -16,6 +16,14 @@ You can still drag onto the other tab, including from search results. On a touch
 - **iPhone and iPad** — Swipe right and tap **Move to Work** or **Move to Personal**.
 
 The destination shows a checkmark and the current list stays open. The todo goes to the end of its section with its notes, deadline and completion status intact. Open the destination to see the last todo you moved. To put it back in its original spot, use **Undo** in the list it came from. Close search first if it's open.
+
+## Drafts
+
+Todos saves unfinished work locally as you type. If you close the app, Quick Add or Details reopens with your draft when you return to that list. Personal and Work keep separate drafts. On iPhone and iPad, a Quick Add title also survives while you edit another todo.
+
+Drafts keep notes, subtask changes, the last subtask you're typing and even a partial deadline. A phrase like `tomorrow` keeps the date you saw in the preview. Editing a saved todo leaves the original unchanged until you save.
+
+**Save** or **Add** finishes the draft. **Cancel** or **Esc** discards it. Empty drafts and unchanged edits don't reopen. Drafts stay out of counts, search, undo history and JSON exports.
 
 ## Subtasks
 
