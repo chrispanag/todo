@@ -86,6 +86,28 @@ struct StoreTests {
         precondition(store.perform(.undo) && store.snapshot.items == [personal])
         precondition(store.perform(.switchView(view: .work)) && store.snapshot.items.isEmpty)
 
+        precondition(store.perform(.save(id: nil, title: "Trip", description: "", deadline: nil,
+                                         subtasks: [Subtask(title: "Pack"), Subtask(title: "Tickets")])))
+        let trip = store.snapshot.items[0]
+        let pack = store.snapshot.items[1]
+        precondition(trip.subtasks.count == 2 && pack.parent == trip.id && pack.depth == 1)
+        precondition(store.perform(.save(id: nil, title: "Passport", description: notes, deadline: due.input)))
+        let passport = store.snapshot.items.last!
+        precondition(store.perform(.nest(id: passport.id, parent: pack.id)))
+        let nested = store.snapshot.items[2]
+        precondition(nested.id == passport.id && nested.depth == 2 && nested.deadline == due)
+        precondition(!store.perform(.nest(id: trip.id, parent: passport.id)))
+        store.query = "milk"
+        precondition(store.snapshot.items == [nested])
+        precondition(store.perform(.save(id: passport.id, title: "Passport", description: notes,
+                                         deadline: due.input, subtasks: [], promote: true)))
+        precondition(store.snapshot.items == [passport])
+        store.query = ""
+        precondition(store.perform(.undo) && store.snapshot.items[2] == nested)
+        precondition(store.perform(.undo) && store.snapshot.items.last == passport)
+        precondition(store.perform(.undo) && store.snapshot.items.first == trip)
+        precondition(store.perform(.undo) && store.snapshot.items.isEmpty)
+
         let blocked = TodoStore(folder: folder.appending(path: "todos.sqlite3"))
         precondition(blocked.loadError != nil)
         print("Todos Swift/Rust integration tests passed")

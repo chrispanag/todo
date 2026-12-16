@@ -33,6 +33,7 @@ impl SearchResults {
         };
         let hits: Vec<_> = list
             .ordered_indices(true)
+            .into_iter()
             .filter_map(|index| {
                 let item = &list.items[index];
                 let title = find(&item.todo.title);
@@ -66,7 +67,7 @@ impl SearchResults {
 impl List {
     pub fn select_result(&mut self, id: Uuid) {
         if let Some(i) = self.index(id) {
-            self.completed_expanded |= self.items[i].todo.done;
+            self.completed_expanded |= self.in_completed(i);
             self.selected = Some(i);
         }
     }

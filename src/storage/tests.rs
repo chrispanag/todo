@@ -26,6 +26,7 @@ fn sqlite_round_trip_and_export_preserve_duplicates_order_and_deadlines() -> Res
     let dir = tempdir()?;
     let timed = Todo {
         title: "Αγορά καφέ".into(),
+        parent: None,
         description: "First line\nSecond line".into(),
         deadline: Some(Deadline::At("2026-12-31T12:05:00".parse()?)),
         done: true,
@@ -95,6 +96,30 @@ fn v1_todos_keep_their_keys_and_pending_revisions_in_personal() -> Result<()> {
     store.switch_view(TodoView::Work, &mut list, &mut other)?;
     assert!(list.items.is_empty());
     assert_eq!(Store::open(dir.path())?.view(), TodoView::Work);
+    Ok(())
+}
+
+#[test]
+fn v2_migration_keeps_work_todos_and_preferences() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Connection::open(dir.path().join("todos.sqlite3"))?;
+    db.execute_batch(include_str!("../schema.sql"))?;
+    db.execute_batch(include_str!("../views.sql"))?;
+    db.execute("UPDATE preferences SET last_view='Work'", [])?;
+    let id = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO todos (id, revision, title, description, done, view_name)
+         VALUES (?1, 5, 'Notes', 'From the client', 0, 'Work')",
+        [id],
+    )?;
+    drop(db);
+    let mut store = Store::open(dir.path())?;
+    assert_eq!(store.view(), TodoView::Work);
+    let items = store.load()?;
+    assert_eq!(items[0].key.id, id);
+    assert_eq!(items[0].todo.parent, None);
+    assert_eq!(items[0].todo.description, "From the client");
+    assert_eq!(pending(&store, id), 5);
     Ok(())
 }
 
@@ -525,5 +550,248 @@ fn stale_drag_rolls_back_partial_shifts_and_undo_respects_other_writers() -> Res
     list.refresh(a.load()?);
     assert!(list.history.is_empty());
     assert_eq!(list.items[1].todo.title, "changed again");
+    Ok(())
+}
+
+fn subtask(title: &str) -> Subtask {
+    Subtask {
+        id: None,
+        title: title.into(),
+        done: false,
+    }
+}
+
+#[test]
+fn editor_saves_children_atomically_and_undo_restores_the_whole_draft() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    let children = [subtask("  Tickets "), subtask("Tickets")];
+    store.save_details(&mut list, None, Some(todo("Trip")), &children)?;
+    let parent = list.items[0].key;
+    assert_eq!(list.selected_id(), Some(parent.id));
+    assert_eq!(list.open_count(), 1);
+    assert_eq!(list.order(), [0, 1, 2]);
+    assert_eq!(list.items, Store::open(dir.path())?.load()?);
+    let initial = list.subtasks(parent.id);
+    assert_ne!(initial[0].id, initial[1].id);
+    assert_eq!(initial[0].title, "Tickets");
+    store.save_details(&mut list, Some(parent), Some(todo("Trip")), &initial)?;
+    assert_eq!(list.history.len(), 1);
+
+    let mut edits = vec![initial[1].clone(), subtask("Hotel")];
+    edits[0].title = "Train".into();
+    edits[0].done = true;
+    store.save_details(&mut list, Some(parent), Some(todo("Holiday")), &edits)?;
+    assert_eq!(list.open_count(), 2);
+    assert_eq!(list.completed_count(), 0);
+    assert_eq!(list.outline()[0].children_done, 1);
+    assert_eq!(list.order(), [0, 2, 3, 1]);
+    assert_eq!(list.items[1].todo.parent, None);
+    assert_eq!(list.items[2].todo.title, "Train");
+    assert_eq!(list.history.len(), 2);
+    store.undo(&mut list)?;
+    assert_eq!(list.items, store.load()?);
+    assert_eq!(list.subtasks(parent.id), initial);
+    assert_eq!(list.items[0].todo.title, "Trip");
+    store.undo(&mut list)?;
+    assert!(list.items.is_empty() && store.load()?.is_empty());
+    assert!(list.history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn nesting_preserves_details_groups_search_and_rejects_cycles() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let ticket = Todo {
+        description: "Morning train".into(),
+        deadline: Some(Deadline::Day("2027-01-02".parse()?)),
+        done: true,
+        ..todo("Ticket")
+    };
+    let child = store.write(None, Some(&ticket))?;
+    let root = store.write(None, Some(&todo("Trip")))?;
+    let parent = store.write(None, Some(&todo("Transport")))?;
+    let mut list = List::new(store.load()?);
+    store.nest(&mut list, parent, root)?;
+    let parent = list.items[2].key;
+    store.nest(&mut list, child, parent)?;
+    let child = list.items[0].key;
+    let root = list.items[1].key;
+    let parent = list.items[2].key;
+    assert_eq!(list.order(), [1, 2, 0]);
+    assert_eq!(
+        list.items[0].todo,
+        Todo {
+            parent: Some(parent.id),
+            ..ticket.clone()
+        }
+    );
+    assert_eq!(list.items, Store::open(dir.path())?.load()?);
+    assert_eq!(list.selected_id(), Some(child.id));
+    assert_eq!(list.outline()[2].depth, 2);
+    assert!(store.nest(&mut list, root, child).is_err());
+    assert!(store.nest(&mut list, child, child).is_err());
+    assert!(store.nest(&mut list, child, parent).is_err());
+    assert_eq!(list.history.len(), 2);
+    assert_eq!(list.items, store.load()?);
+    let mut json = Vec::new();
+    store.export(&mut json)?;
+    let exported: serde_json::Value = serde_json::from_slice(&json)?;
+    assert_eq!(exported.as_array().unwrap().len(), 1);
+    assert_eq!(
+        exported[0]["subtasks"][0]["subtasks"][0],
+        serde_json::to_value(&ticket)?
+    );
+
+    let done = Todo {
+        done: true,
+        ..todo("Trip")
+    };
+    list.apply(store.write(Some(root), Some(&done))?, Some(done));
+    assert!(list.order().is_empty());
+    let found = crate::model::SearchResults::new(&list, "morning", None);
+    list.select_result(found.selected_id().unwrap());
+    assert!(list.completed_expanded);
+    assert_eq!(list.order(), [1, 2, 0]);
+    assert_eq!(list.selected_id(), Some(child.id));
+    store.undo(&mut list)?;
+    store.undo(&mut list)?;
+    assert_eq!(list.items[0].todo, ticket);
+    assert_eq!(list.items, store.load()?);
+    Ok(())
+}
+
+#[test]
+fn moving_and_deleting_branches_preserve_descendants_and_undo_order() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    store.save_details(
+        &mut list,
+        None,
+        Some(todo("a")),
+        &[subtask("b"), subtask("c")],
+    )?;
+    let b = list.items[1].key;
+    let child = list.items[1].todo.clone();
+    store.save_details(&mut list, Some(b), Some(child), &[subtask("d")])?;
+    assert_eq!(list.order(), [0, 1, 3, 2]);
+    assert!(list.move_path(0, 1).is_none());
+    let path = list.step_path(1).unwrap();
+    list.apply_move(store.reorder(&path)?, false);
+    assert_eq!(list.order(), [0, 1, 2, 3]);
+    let b = list.items[2].key;
+    store.save_details(&mut list, Some(b), None, &[])?;
+    assert_eq!(list.subtasks(list.items[0].key.id).len(), 2);
+    assert_eq!(list.items[2].todo.title, "d");
+    store.undo(&mut list)?;
+    let b = list.items[2].key;
+    store.transfer(&mut list, b, TodoView::Work)?;
+    assert_eq!(list.items.len(), 2);
+    let work = List::new(store.read_view(TodoView::Work)?);
+    assert_eq!(work.order(), [1, 0]);
+    assert_eq!(work.items[0].todo.parent, Some(b.id));
+    assert_eq!(work.items[1].todo.parent, None);
+    store.undo(&mut list)?;
+    assert_eq!(list.items[2].todo.parent, Some(list.items[0].key.id));
+    let root = list.items[0].key;
+    store.transfer(&mut list, root, TodoView::Work)?;
+    assert!(list.items.is_empty());
+    assert_eq!(store.read_view(TodoView::Work)?.len(), 4);
+    for expected in [4, 4, 3, 0] {
+        store.undo(&mut list)?;
+        assert_eq!(list.items.len(), expected);
+        assert_eq!(list.items, store.load()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_or_stale_subtasks_roll_back_the_entire_edit() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut other = Store::open(dir.path())?;
+    let mut list = List::default();
+    assert!(
+        store
+            .save_details(
+                &mut list,
+                None,
+                Some(todo("Trip")),
+                &[subtask("First"), subtask(" ")]
+            )
+            .is_err()
+    );
+    assert!(store.load()?.is_empty());
+    store.save_details(&mut list, None, Some(todo("Trip")), &[subtask("Hotel")])?;
+    let parent = list.items[0].key;
+    let child = list.items[1].key;
+    let mut edited = list.subtasks(parent.id);
+    edited[0].done = true;
+    other.write(
+        Some(child),
+        Some(&Todo {
+            title: "Flight".into(),
+            ..list.items[1].todo.clone()
+        }),
+    )?;
+    assert!(
+        store
+            .save_details(&mut list, Some(parent), Some(todo("New title")), &edited)
+            .is_err()
+    );
+    assert_eq!(other.load()?[0].key, parent);
+    assert_eq!(list.items[1].key, child);
+    assert!(store.transfer(&mut list, parent, TodoView::Work).is_err());
+    assert!(store.read_view(TodoView::Work)?.is_empty());
+    assert!(store.refresh_if_changed(&mut list)?);
+    assert_eq!(list.items[1].todo.title, "Flight");
+    assert!(list.history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_new_child_in_the_destination_invalidates_transfer_undo() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    let mut other = List::default();
+    let key = store.write(None, Some(&todo("Trip")))?;
+    list.apply(key, Some(todo("Trip")));
+    store.transfer(&mut list, key, TodoView::Work)?;
+    store.switch_view(TodoView::Work, &mut list, &mut other)?;
+    let parent = list.items[0].key;
+    let child = store.write(None, Some(&todo("Tickets")))?;
+    list.apply(child, Some(todo("Tickets")));
+    store.nest(&mut list, child, parent)?;
+    store.switch_view(TodoView::Personal, &mut list, &mut other)?;
+    assert!(list.history.is_empty());
+    assert_eq!(store.read_view(TodoView::Work)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn database_rejects_cycles_and_cross_view_parents_even_with_fresh_keys() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let root = store.write(None, Some(&todo("Parent")))?;
+    let child = store.write(
+        None,
+        Some(&Todo {
+            parent: Some(root.id),
+            ..todo("Child")
+        }),
+    )?;
+    let invalid = Todo {
+        parent: Some(child.id),
+        ..todo("Cycle")
+    };
+    assert!(store.write(Some(root), Some(&invalid)).is_err());
+    assert_eq!(store.load()?[0].key, root);
+    store.switch_view(TodoView::Work, &mut List::default(), &mut List::default())?;
+    assert!(store.write(None, Some(&invalid)).is_err());
+    assert!(store.load()?.is_empty());
     Ok(())
 }

@@ -185,6 +185,43 @@ final class TodosUITests: XCTestCase {
         XCTAssertTrue(item.waitForExistence(timeout: 3))
     }
 
+    func testSubtasksInDetailsAndDragToNest() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        app.textFields["Todo title"].typeText("Pack bags\n")
+        app.textFields["Todo title"].typeText("Trip")
+        app.buttons["Details"].tap()
+        let field = app.textFields["Add a subtask"]
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        let deadline = app.textFields["Tomorrow at 9am"]
+        XCTAssertLessThan(field.frame.maxY, deadline.frame.minY)
+        field.tap()
+        field.typeText("Book hotel\n")
+        field.typeText("Collect keys")
+        XCTAssertLessThan(app.textFields["Subtask title"].frame.maxY, deadline.frame.minY)
+        capture("Subtasks in Details", app)
+        app.buttons["Save"].tap()
+        let child = app.buttons["Complete Book hotel"]
+        let source = app.buttons["Pack bags"]
+        XCTAssertTrue(child.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Complete Collect keys"].exists)
+        XCTAssertGreaterThan(child.frame.minX, app.buttons["Complete Trip"].frame.minX)
+        child.tap()
+        XCTAssertTrue(app.buttons["Reopen Book hotel"].waitForExistence(timeout: 3))
+        let target = app.buttons["Collect keys"]
+        source.press(forDuration: 0.8, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.5)
+        XCTAssertTrue(target.waitForNonExistence(timeout: 4))
+        XCTAssertGreaterThan(app.buttons["Complete Pack bags"].frame.minX,
+                             app.buttons["Complete Collect keys"].frame.minX)
+        capture("Subtasks", app)
+        app.buttons["Undo"].tap()
+        XCTAssertTrue(app.buttons["Pack bags"].waitForExistence(timeout: 3))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["Reopen Book hotel"].waitForExistence(timeout: 5))
+        XCTAssertLessThan(source.frame.minX, target.frame.minX)
+    }
+
     func testReorder() {
         let app = launch()
         app.buttons["New todo"].tap()

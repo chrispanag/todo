@@ -2,6 +2,12 @@ use super::*;
 use gpui::{PathBuilder, Pixels, Point, WeakEntity, canvas};
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DropTarget {
+    Nest(usize),
+    Reorder { to: usize, line: usize, below: bool },
+}
+
 const HOLD_TIME: Duration = Duration::from_millis(450);
 
 #[derive(Default)]
@@ -114,9 +120,32 @@ impl Render for DragPreview {
             .text_size(px(14.));
         let title = div().min_w_0().truncate().child(self.title.clone());
         let Some((side, held)) = side else {
+            let nesting = self.owner.upgrade().is_some_and(|owner| {
+                let app = owner.read(cx);
+                app.find.is_none()
+                    && !horizontal(app.drag_origin, pointer)
+                    && app.dragging.is_some_and(|key| {
+                        matches!(app.destination(key, pointer), Some(DropTarget::Nest(_)))
+                    })
+            });
             return card
-                .child(icon(IconName::GripVertical, 15., c.tint))
-                .child(title);
+                .child(icon(
+                    if nesting {
+                        IconName::ArrowRight
+                    } else {
+                        IconName::GripVertical
+                    },
+                    15.,
+                    c.tint,
+                ))
+                .child(column().min_w_0().child(title).when(nesting, |s| {
+                    s.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(c.tint)
+                            .child("Make subtask"),
+                    )
+                }));
         };
         let right = side.to == TodoView::Work;
         let ready = side.reached() && held >= 1.;
@@ -251,7 +280,7 @@ impl Todos {
 
     // Child bounds are in unscrolled coordinates. Use actual row midpoints:
     // notes, wrapped titles and narrow-window deadlines all change the height.
-    fn destination(&self, key: Key, pointer: Point<Pixels>) -> Option<usize> {
+    fn destination(&self, key: Key, pointer: Point<Pixels>) -> Option<DropTarget> {
         if self.draft.is_some() || !self.scroll.bounds().contains(&pointer) {
             return None;
         }
@@ -259,7 +288,11 @@ impl Todos {
         drop_slot(&self.list, key, y, |i| self.scroll.bounds_for_item(i))
     }
 
-    pub(super) fn drag_target(&self, window: &mut Window, cx: &Context<Self>) -> Option<usize> {
+    pub(super) fn drag_target(
+        &self,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> Option<DropTarget> {
         let key = self.dragging?;
         let pointer = window.mouse_position();
         if horizontal(self.drag_origin, pointer) {
@@ -330,7 +363,20 @@ impl Todos {
             && let Some(from) = self.list.index(key.id)
         {
             self.focus.focus(window, cx);
-            self.move_todo(self.list.move_path(from, to), cx);
+            match to {
+                DropTarget::Reorder { to, .. } => self.move_todo(self.list.move_path(from, to), cx),
+                DropTarget::Nest(i) => {
+                    let parent = self.list.items[i].key;
+                    let Some(store) = &mut self.store else { return };
+                    match store.nest(&mut self.list, key, parent) {
+                        Ok(()) => {
+                            self.save_error = None;
+                            self.reveal(cx);
+                        }
+                        Err(error) => self.write_failed(error, cx),
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -341,36 +387,42 @@ fn drop_slot(
     key: Key,
     y: Pixels,
     bounds: impl Fn(usize) -> Option<Bounds<Pixels>>,
-) -> Option<usize> {
+) -> Option<DropTarget> {
     let from = list.index(key.id)?;
-    let item = &list.items[from];
-    if item.key != key || (item.todo.done && !list.completed_expanded) {
+    let source = &list.items[from];
+    let completed = list.in_completed(from);
+    if source.key != key || (completed && !list.completed_expanded) {
         return None;
     }
-    let open = list.open_count();
-    if open < list.items.len() {
+    let order = list.order();
+    let open = list.open_row_count();
+    let mut target = None;
+    for (row, &i) in order.iter().enumerate() {
+        let rect = bounds(row + usize::from(row >= open))?;
+        // Reserve the middle of the row for nesting. The edges still show
+        // an insertion line, including on rows with long notes.
+        let edge = (rect.size.height * 0.25).min(px(14.));
+        if y >= rect.top() + edge && y < rect.bottom() - edge {
+            return list.can_nest(from, i).then_some(DropTarget::Nest(i));
+        }
+        if !source.todo.sibling_of(&list.items[i].todo) {
+            continue;
+        }
+        if i < from && y <= rect.center().y {
+            target.get_or_insert((i, false));
+        } else if i > from && y >= rect.center().y {
+            target = Some((i, true));
+        }
+    }
+    if list.completed_count() > 0 {
         let heading = bounds(open)?;
-        if (item.todo.done && y < heading.bottom()) || (!item.todo.done && y >= heading.top()) {
+        if (completed && y < heading.bottom()) || (!completed && y >= heading.top()) {
             return None;
         }
     }
-    let order = list.order();
-    let (section, first) = if item.todo.done {
-        (&order[open..], open + 1)
-    } else {
-        (&order[..open], 0)
-    };
-    let mut target = None;
-    for (row, &i) in section.iter().enumerate() {
-        let middle = bounds(first + row)?.center().y;
-        if i < from && y <= middle {
-            return Some(i);
-        }
-        if i > from && y >= middle {
-            target = Some(i);
-        }
-    }
-    target
+    let (to, below) = target?;
+    let line = if below { *list.branch(to).last()? } else { to };
+    Some(DropTarget::Reorder { to, line, below })
 }
 
 #[cfg(test)]
@@ -465,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_uses_variable_row_heights_and_excludes_the_other_section() {
+    fn drop_uses_variable_heights_and_keeps_reordering_in_the_same_section() {
         let mut list = List::new(
             [false, true, false, false, true]
                 .into_iter()
@@ -501,18 +553,65 @@ mod tests {
             ))
         };
         let target = |i: usize, y| drop_slot(&list, list.items[i].key, px(y), bounds);
-        assert_eq!(target(0, 89.), None);
-        assert_eq!(target(0, 90.), Some(2));
-        assert_eq!(target(0, 175.), Some(3));
-        assert_eq!(target(3, 5.), Some(0));
-        assert_eq!(target(3, 55.), Some(2));
+        let reorder = |to, below| {
+            Some(DropTarget::Reorder {
+                to,
+                line: to,
+                below,
+            })
+        };
+        assert_eq!(target(0, 43.), None);
+        assert_eq!(target(0, 90.), Some(DropTarget::Nest(2)));
+        assert_eq!(target(0, 136.), reorder(2, true));
+        assert_eq!(target(0, 175.), reorder(3, true));
+        assert_eq!(target(3, 5.), reorder(0, false));
+        assert_eq!(target(3, 49.), reorder(2, false));
         assert_eq!(target(0, 181.), None);
         assert_eq!(target(0, 245.), None);
         assert_eq!(target(4, 195.), None);
-        assert_eq!(target(4, 230.), Some(1));
-        assert_eq!(target(1, 280.), Some(4));
+        assert_eq!(target(4, 215.), reorder(1, false));
+        assert_eq!(target(1, 286.), reorder(4, true));
+        assert_eq!(target(0, 22.), None);
         let stale = list.items[0].key;
         list.items[0].key.revision += 1;
         assert_eq!(drop_slot(&list, stale, px(175.), bounds), None);
+    }
+
+    #[test]
+    fn drop_on_a_subtask_nests_and_the_edge_reorders_whole_branches() {
+        let mut list = List::new(
+            (1..=3)
+                .map(|position| Record {
+                    key: Key {
+                        id: Uuid::new_v4(),
+                        position,
+                        revision: 1,
+                    },
+                    todo: Todo::default(),
+                })
+                .collect(),
+        );
+        // The subtask occupies the first slot on disk but the last row on screen.
+        list.items[0].todo.parent = Some(list.items[2].key.id);
+        assert_eq!(list.order(), [1, 2, 0]);
+        let target = |i: usize, y| {
+            drop_slot(&list, list.items[i].key, px(y), |row| {
+                Some(Bounds::new(
+                    point(px(0.), px(row as f32 * 40.)),
+                    size(px(400.), px(40.)),
+                ))
+            })
+        };
+        assert_eq!(target(1, 100.), Some(DropTarget::Nest(0)));
+        assert_eq!(target(2, 100.), None);
+        assert_eq!(target(0, 60.), None);
+        assert_eq!(
+            target(1, 117.),
+            Some(DropTarget::Reorder {
+                to: 2,
+                line: 0,
+                below: true
+            })
+        );
     }
 }

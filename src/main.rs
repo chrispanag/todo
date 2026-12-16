@@ -14,7 +14,7 @@ use gpui_component::{
 };
 use std::time::Duration;
 use todolist::{
-    model::{self, Deadline, Key, List, Record, Todo, TodoView},
+    model::{self, Deadline, Key, List, Record, Subtask, Todo, TodoView},
     storage::Store,
 };
 
@@ -197,7 +197,35 @@ fn setup_shortcuts(cx: &mut App) {
     ]);
 }
 
+struct ChildInput {
+    id: Option<uuid::Uuid>,
+    title: Entity<InputState>,
+    done: bool,
+}
+
+impl ChildInput {
+    fn new(item: &Subtask, window: &mut Window, cx: &mut Context<Todos>) -> Self {
+        let title = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Subtask title")
+                .default_value(item.title.clone())
+        });
+        cx.subscribe(&title, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
+        Self {
+            id: item.id,
+            title,
+            done: item.done,
+        }
+    }
+}
+
 struct Draft {
+    original_children: Vec<Subtask>,
+    children: Vec<ChildInput>,
+    new_child: Entity<InputState>,
+    child_scroll: ScrollHandle,
+    promote: bool,
     original: Option<Record>,
     quick: bool,
     title: Entity<InputState>,
@@ -207,6 +235,12 @@ struct Draft {
 }
 
 impl Draft {
+    fn description_rows(window: &Window) -> usize {
+        // Keep room for a checklist row, the add field and the deadline preview.
+        let extra = (window.viewport_size().height - px(395.)) / px(28.);
+        (2 + extra as usize).min(5)
+    }
+
     fn has_title(&self, cx: &App) -> bool {
         !self.title.read(cx).value().trim().is_empty()
     }
@@ -219,16 +253,27 @@ impl Draft {
     }
 
     fn cycle(&self, reverse: bool, window: &mut Window, cx: &mut App) {
-        let fields = [
+        let mut fields = vec![
             self.title.read(cx).focus_handle(cx),
             self.notes.read(cx).focus_handle(cx),
-            self.deadline.read(cx).focus_handle(cx),
         ];
+        let first_child = fields.len();
+        fields.extend(
+            self.children
+                .iter()
+                .map(|child| child.title.read(cx).focus_handle(cx)),
+        );
+        fields.push(self.new_child.read(cx).focus_handle(cx));
+        fields.push(self.deadline.read(cx).focus_handle(cx));
         let index = fields
             .iter()
             .position(|f| f.is_focused(window))
             .unwrap_or(0);
-        fields[(index + if reverse { 2 } else { 1 }) % 3].focus(window, cx);
+        let next = (index + if reverse { fields.len() - 1 } else { 1 }) % fields.len();
+        if (first_child..first_child + self.children.len()).contains(&next) {
+            self.child_scroll.scroll_to_item(next - first_child);
+        }
+        fields[next].focus(window, cx);
     }
 }
 
@@ -377,14 +422,15 @@ impl Todos {
     }
 
     fn draft_changed(&self) -> bool {
-        self.draft
-            .as_ref()
-            .and_then(|d| d.original.as_ref())
-            .is_some_and(|old| {
-                self.list
-                    .index(old.key.id)
-                    .is_none_or(|i| self.list.items[i].key != old.key)
-            })
+        let Some(draft) = &self.draft else {
+            return false;
+        };
+        draft.original.as_ref().is_some_and(|old| {
+            self.list
+                .index(old.key.id)
+                .is_none_or(|i| self.list.items[i].key != old.key)
+                || self.list.subtasks(old.key.id) != draft.original_children
+        })
     }
 
     fn edit(
@@ -405,13 +451,23 @@ impl Todos {
                 .default_value(item.title)
         });
         let notes = cx.new(|cx| {
+            let mut rows = Draft::description_rows(window);
+            cx.observe_window_bounds(window, move |notes: &mut TextareaState, window, cx| {
+                let limit = Draft::description_rows(window);
+                if limit != rows {
+                    rows = limit;
+                    notes.set_auto_grow(1, rows, cx);
+                }
+            })
+            .detach();
             TextareaState::new(window, cx)
+                .auto_grow(1, rows)
                 .placeholder("Add a description…")
                 .default_value(item.description)
         });
         let due = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Tomorrow at 9am")
+                .placeholder("Add a deadline")
                 .default_value(item.deadline.map(Deadline::input).unwrap_or_default())
         });
         cx.subscribe(&title, |_, _, _: &InputEvent, cx| cx.notify())
@@ -427,7 +483,21 @@ impl Todos {
             cx.notify();
         })
         .detach();
+        let original_children = original
+            .as_ref()
+            .map(|r| self.list.subtasks(r.key.id))
+            .unwrap_or_default();
+        let children = original_children
+            .iter()
+            .map(|s| ChildInput::new(s, window, cx))
+            .collect();
+        let new_child = cx.new(|cx| InputState::new(window, cx).placeholder("Add a subtask"));
         let draft = Draft {
+            original_children,
+            children,
+            new_child,
+            child_scroll: ScrollHandle::new(),
+            promote: false,
             original,
             quick: index.is_none() && !deadline,
             title,
@@ -468,6 +538,25 @@ impl Todos {
         self.reveal(cx);
     }
 
+    fn add_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = &mut self.draft else { return };
+        let title = draft.new_child.read(cx).value().trim().to_owned();
+        if !title.is_empty() {
+            let item = Subtask {
+                id: None,
+                title,
+                done: false,
+            };
+            draft.children.push(ChildInput::new(&item, window, cx));
+            draft.child_scroll.scroll_to_item(draft.children.len() - 1);
+            draft
+                .new_child
+                .update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     fn save_draft(&mut self, keep_adding: bool, window: &mut Window, cx: &mut Context<Self>) {
         // A conflicted edit may only be copied by explicitly choosing Save as new.
         if self.draft_changed() {
@@ -489,14 +578,42 @@ impl Todos {
         };
         let original = draft.original.as_ref();
         let todo = Todo {
+            parent: original
+                .and_then(|r| r.todo.parent)
+                .filter(|_| !draft.promote),
             title,
             deadline,
             description: draft.notes.read(cx).value().trim().to_owned(),
             done: original.is_some_and(|r| r.todo.done),
         };
-        if original.is_some_and(|r| r.todo == todo)
-            || self.commit(original.map(|r| r.key), Some(todo), cx)
-        {
+        let key = original.map(|r| r.key);
+        if !draft.quick {
+            let mut children = Vec::new();
+            for child in &draft.children {
+                let title = child.title.read(cx).value().trim().to_owned();
+                if title.is_empty() {
+                    child.title.read(cx).focus_handle(cx).focus(window, cx);
+                    draft.child_scroll.scroll_to_item(children.len());
+                    return;
+                }
+                children.push(Subtask {
+                    id: child.id.filter(|_| original.is_some()),
+                    title,
+                    done: child.done,
+                });
+            }
+            let pending = draft.new_child.read(cx).value().trim().to_owned();
+            if !pending.is_empty() {
+                children.push(Subtask {
+                    id: None,
+                    title: pending,
+                    done: false,
+                });
+            }
+            if self.save_details(key, Some(todo), &children, cx) {
+                self.close_editor(window, cx);
+            }
+        } else if self.commit(key, Some(todo), cx) {
             if keep_adding {
                 self.draft.as_ref().unwrap().title.update(cx, |field, cx| {
                     field.set_value("", window, cx);
@@ -504,6 +621,30 @@ impl Todos {
                 });
             } else {
                 self.close_editor(window, cx);
+            }
+        }
+    }
+
+    fn save_details(
+        &mut self,
+        key: Option<Key>,
+        value: Option<Todo>,
+        children: &[Subtask],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(store) = &mut self.store else {
+            return false;
+        };
+        match store.save_details(&mut self.list, key, value, children) {
+            Ok(()) => {
+                self.motion.settle();
+                self.save_error = None;
+                self.reveal(cx);
+                true
+            }
+            Err(error) => {
+                self.write_failed(error, cx);
+                false
             }
         }
     }
@@ -609,7 +750,7 @@ impl Todos {
 
     fn delete(&mut self, cx: &mut Context<Self>) {
         if let Some(i) = self.list.selected {
-            self.commit(Some(self.list.items[i].key), None, cx);
+            self.save_details(Some(self.list.items[i].key), None, &[], cx);
         }
     }
 
@@ -620,7 +761,7 @@ impl Todos {
         // Show the first completed row without jumping back to the selected task.
         if self.list.completed_expanded {
             self.motion.expand(cx);
-            let heading = self.list.open_count() + usize::from(self.draft.is_some());
+            let heading = self.list.open_row_count() + usize::from(self.draft.is_some());
             self.scroll.scroll_to_item(heading + 1);
         }
         cx.notify();
@@ -629,9 +770,9 @@ impl Todos {
     fn reveal(&self, cx: &mut Context<Self>) {
         if self.draft.as_ref().is_some_and(|draft| draft.quick) {
             self.scroll
-                .scroll_to_item(self.list.open_count() + self.motion.extra_rows());
+                .scroll_to_item(self.list.open_row_count() + self.motion.extra_rows());
         } else if let Some(i) = self.list.selected {
-            let pos = if self.list.items[i].todo.done {
+            let pos = if self.list.in_completed(i) {
                 // Completed tasks follow the open rows and the heading.
                 self.list.order().iter().position(|&id| id == i).unwrap()
                     + self.motion.extra_rows()
@@ -639,7 +780,7 @@ impl Todos {
             } else {
                 self.motion
                     .open_rows(&self.list)
-                    .position(|id| id == i)
+                    .position(|row| row.index == i)
                     .unwrap()
             };
             self.scroll.scroll_to_item(pos);

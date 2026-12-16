@@ -12,12 +12,22 @@ struct Deadline: Decodable, Equatable {
     let urgency: Urgency
 }
 
+struct Subtask: Codable, Equatable {
+    var id: UUID?
+    var title: String
+    var done = false
+}
+
 struct Todo: Identifiable, Decodable, Equatable {
     let id: UUID
     let title: String
     let description: String
     let done: Bool
     let deadline: Deadline?
+    let parent: UUID?
+    let depth: Int
+    let completedSection: Bool
+    let subtasks: [Subtask]
 }
 
 enum TodoView: String, Codable, CaseIterable {
@@ -38,7 +48,9 @@ enum Action: Encodable {
     case read
     case switchView(view: TodoView)
     case preview(input: String)
-    case save(id: UUID?, title: String, description: String, deadline: String?)
+    case save(id: UUID?, title: String, description: String, deadline: String?,
+              subtasks: [Subtask]? = nil, promote: Bool = false)
+    case nest(id: UUID, parent: UUID)
     case toggle(id: UUID)
     case delete(id: UUID)
     case move(id: UUID, to: UUID)
@@ -149,6 +161,12 @@ final class TodoStore {
         // SwiftUI reports an insertion gap in the original list. Rust takes a final slot.
         let to = destination > from ? destination - 1 : destination
         guard from != to, section.indices.contains(to) else { return }
-        perform(.move(id: section[from].id, to: section[to].id))
+        // The list is flattened for display. Only cross slots belonging to siblings.
+        let step = from < to ? -1 : 1
+        let item = section[from]
+        guard let slot = stride(from: to, to: from, by: step).first(where: {
+            section[$0].parent == item.parent
+        }) else { return }
+        perform(.move(id: item.id, to: section[slot].id))
     }
 }

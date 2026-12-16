@@ -1,6 +1,7 @@
 mod find;
 mod motion;
 mod reorder;
+mod subtasks;
 
 pub(crate) use find::Find;
 pub(crate) use motion::Motion;
@@ -18,6 +19,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use model::Urgency;
+use reorder::DropTarget;
 
 #[derive(Clone, Copy)]
 struct Colors {
@@ -130,7 +132,7 @@ struct Rows {
     now: chrono::NaiveDateTime,
     narrow: bool,
     busy: bool,
-    target: Option<usize>,
+    target: Option<DropTarget>,
 }
 
 impl Todos {
@@ -237,9 +239,8 @@ impl Todos {
     fn list_view(&self, window: &mut Window, cx: &mut Context<Self>, c: Colors) -> Div {
         let quick = self.draft.as_ref();
         let entering = quick.is_some_and(|draft| draft.has_title(cx));
-        let order = self.list.order();
         let open = self.list.open_count();
-        let completed = self.list.items.len() - open;
+        let completed = self.list.completed_count();
         let narrow = window.viewport_size().width < px(460.);
         let mut rows = column()
             .id("items")
@@ -269,7 +270,8 @@ impl Todos {
                 && let Some(t) = self.list.selected_id().and_then(|id| self.motion.added(id))
                 && t < 0.65
             {
-                self.scroll.scroll_to_item(open + self.motion.extra_rows());
+                self.scroll
+                    .scroll_to_item(self.list.open_row_count() + self.motion.extra_rows());
                 field = motion::next_field(field, t);
             }
             rows = rows.child(motion::entering(field, "quick-entry"));
@@ -318,20 +320,28 @@ impl Todos {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_completed(cx))),
             );
         }
-        for &i in &order[open..] {
-            let mut task = self.task_row(i, &layout, false, c, cx);
-            if let Some(check) = self.motion.check(self.list.items[i].key.id)
-                && self.list.selected != Some(i)
+        if self.list.completed_expanded {
+            for entry in self
+                .list
+                .outline()
+                .into_iter()
+                .filter(|row| row.completed_section)
             {
-                let t = check.collapse();
-                task = column()
-                    .flex_none()
-                    .overflow_hidden()
-                    .h(px(46. * t))
-                    .opacity(t)
-                    .child(task);
+                let i = entry.index;
+                let mut task = self.task_row(entry, &layout, false, c, cx);
+                if let Some(check) = self.motion.check(self.list.items[i].key.id)
+                    && self.list.selected != Some(i)
+                {
+                    let t = check.collapse();
+                    task = column()
+                        .flex_none()
+                        .overflow_hidden()
+                        .h(px(46. * t))
+                        .opacity(t)
+                        .child(task);
+                }
+                rows = rows.child(self.motion.completed(task));
             }
-            rows = rows.child(self.motion.completed(task));
         }
         let content = column().flex_1().min_h_0().when(!entering, |s| {
             s.on_action(cx.listener(|this, _: &input::Undo, _, cx| this.undo(cx)))
@@ -590,12 +600,13 @@ impl Todos {
 
     fn task_row(
         &self,
-        i: usize,
+        entry: model::OutlineRow,
         layout: &Rows,
         open_section: bool,
         c: Colors,
         cx: &mut Context<Self>,
     ) -> Div {
+        let i = entry.index;
         let item = &self.list.items[i].todo;
         let task_key = self.list.items[i].key;
         let id = task_key.id;
@@ -609,7 +620,7 @@ impl Todos {
             self.draft.is_none() && Some(i) == self.list.selected,
             |check| check.selected,
         );
-        let done = !open_section;
+        let done = item.done && finishing.is_none();
         let busy = layout.busy;
         // Even a lone todo can be dragged to the other view.
         let can_move = self.draft.is_none();
@@ -647,6 +658,15 @@ impl Todos {
                     .w_full()
                     .gap(px(10.))
                     .child(title)
+                    .when(!entry.children.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .text_color(c.quiet)
+                                .text_size(px(12.))
+                                .child(format!("{}/{}", entry.children_done, entry.children.len())),
+                        )
+                    })
                     .when(!layout.narrow, |s| s.children(due.take()))
                     .when(can_move, |s| {
                         s.child(
@@ -749,6 +769,7 @@ impl Todos {
             .group("todo-row")
             .flex()
             .flex_none()
+            .ml(px(entry.depth.min(6) as f32 * 23.))
             .rounded(px(10.))
             .mb(px(1.))
             .map(|s| self.motion.highlight(id, s, c))
@@ -764,22 +785,34 @@ impl Todos {
             .child(check)
             .child(details)
             .when(self.dragging == Some(task_key), |s| s.opacity(0.4))
-            .when(layout.target == Some(i), |s| {
-                let below = self
-                    .dragging
-                    .is_some_and(|key| key.position < task_key.position);
-                s.child(
+            .when(layout.target == Some(DropTarget::Nest(i)), |s| {
+                s.bg(c.selected).child(
                     div()
                         .absolute()
-                        .left(px(4.))
-                        .right(px(4.))
-                        .h(px(2.))
-                        .rounded_full()
-                        .bg(c.tint)
-                        .when(below, |s| s.bottom_0())
-                        .when(!below, |s| s.top_0()),
+                        .inset_0()
+                        .rounded(px(10.))
+                        .border(px(1.5))
+                        .border_color(c.tint),
                 )
             })
+            .when(
+                matches!(layout.target, Some(DropTarget::Reorder {line, ..}) if line == i),
+                |s| {
+                    let below =
+                        matches!(layout.target, Some(DropTarget::Reorder { below: true, .. }));
+                    s.child(
+                        div()
+                            .absolute()
+                            .left(px(4.))
+                            .right(px(4.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(c.tint)
+                            .when(below, |s| s.bottom_0())
+                            .when(!below, |s| s.top_0()),
+                    )
+                },
+            )
     }
 
     fn undo_button(&self, compact: bool, c: Colors, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -894,13 +927,15 @@ impl Todos {
         let has_title = draft.has_title(cx);
         let now = Local::now().naive_local();
         let deadline = draft.resolved_deadline;
-        let valid = has_title && deadline.is_ok();
+        let valid = has_title
+            && deadline.is_ok()
+            && draft
+                .children
+                .iter()
+                .all(|s| !s.title.read(cx).value().trim().is_empty());
         let (hint, color) = match deadline {
             Err(message) => (message.to_owned(), c.late),
-            Ok(None) => (
-                "Try “next Monday”, “end of month” or 14:30".to_owned(),
-                c.quiet,
-            ),
+            Ok(None) => ("Try “next Monday” or “tomorrow at 9am”".to_owned(), c.quiet),
             Ok(Some(d)) => {
                 let (urgency, label) = d.preview(now);
                 (
@@ -914,6 +949,11 @@ impl Todos {
             }
         };
         let deadline_focused = draft.deadline.read(cx).focus_handle(cx).is_focused(window);
+        let spacing = if window.viewport_size().height < px(450.) {
+            px(5.)
+        } else {
+            px(9.)
+        };
         let conflict = self.draft_changed();
         let label = if conflict { "Save as new" } else { "Save" };
         let mut save = primary("save")
@@ -937,17 +977,22 @@ impl Todos {
             .flex_1()
             .min_h_0()
             .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
-                if action.secondary
-                    || !this
-                        .draft
-                        .as_ref()
-                        .unwrap()
-                        .notes
-                        .read(cx)
-                        .focus_handle(cx)
-                        .is_focused(window)
+                let draft = this.draft.as_ref().unwrap();
+                if !action.secondary && draft.notes.read(cx).focus_handle(cx).is_focused(window) {
+                    return;
+                }
+                cx.stop_propagation();
+                if !action.secondary && draft.new_child.read(cx).focus_handle(cx).is_focused(window)
                 {
-                    cx.stop_propagation();
+                    this.add_subtask(window, cx);
+                } else if !action.secondary
+                    && draft
+                        .children
+                        .iter()
+                        .any(|child| child.title.read(cx).focus_handle(cx).is_focused(window))
+                {
+                    draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
+                } else {
                     this.save_draft(false, window, cx);
                 }
             }))
@@ -967,10 +1012,12 @@ impl Todos {
                 column()
                     .flex_1()
                     .px(px(24.))
-                    .gap(px(12.))
+                    .gap(spacing)
                     .min_h_0()
                     .child(
-                        div()
+                        row()
+                            .justify_between()
+                            .flex_none()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c.quiet)
@@ -978,7 +1025,42 @@ impl Todos {
                                 "Edit todo"
                             } else {
                                 "New todo"
-                            }),
+                            })
+                            .when(
+                                draft
+                                    .original
+                                    .as_ref()
+                                    .is_some_and(|r| r.todo.parent.is_some()),
+                                |s| {
+                                    s.child(
+                                        row()
+                                            .id("promote")
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .gap(px(5.))
+                                            .text_color(c.tint)
+                                            .child(icon(
+                                                if draft.promote {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::ArrowLeft
+                                                },
+                                                14.,
+                                                c.tint,
+                                            ))
+                                            .child(if draft.promote {
+                                                "Top-level on save"
+                                            } else {
+                                                "Make top-level"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let draft = this.draft.as_mut().unwrap();
+                                                draft.promote = !draft.promote;
+                                                cx.notify();
+                                            })),
+                                    )
+                                },
+                            ),
                     )
                     .child(
                         row()
@@ -1003,62 +1085,49 @@ impl Todos {
                             ),
                     )
                     .child(
-                        div().ml(px(28.)).flex_1().min_h_0().child(
+                        div().ml(px(28.)).min_h(px(36.)).child(
                             Textarea::new(&draft.notes)
                                 .aria_label("Description")
                                 .appearance(false)
-                                .text_size(px(15.))
-                                .h(gpui::relative(1.)),
+                                .text_size(px(15.)),
                         ),
                     )
+                    .child(self.subtask_editor(draft, window, c, cx))
                     .child(
                         column()
                             .flex_none()
-                            .gap(px(6.))
-                            .pb(px(18.))
+                            .border_t_1()
+                            .border_color(c.rule)
+                            .py(spacing)
                             .child(
                                 row()
-                                    .gap(px(8.))
-                                    .child(icon(IconName::Calendar, 15., c.quiet))
+                                    .gap(px(10.))
+                                    .child(row().w(px(18.)).justify_center().child(icon(
+                                        IconName::Calendar,
+                                        16.,
+                                        if deadline_focused { c.tint } else { c.quiet },
+                                    )))
                                     .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(c.quiet)
-                                            .child("Deadline"),
-                                    )
-                                    .child(
-                                        div()
+                                        Input::new(&draft.deadline)
+                                            .aria_label("Deadline")
+                                            .appearance(false)
                                             .flex_1()
-                                            .min_w_0()
-                                            .rounded(px(7.))
-                                            .border_1()
-                                            .border_color(if deadline.is_err() {
-                                                c.late
-                                            } else if deadline_focused {
-                                                c.tint
-                                            } else {
-                                                c.rule
-                                            })
-                                            .bg(c.wash)
-                                            .px(px(7.))
-                                            .child(
-                                                Input::new(&draft.deadline)
-                                                    .aria_label("Deadline")
-                                                    .appearance(false),
-                                            ),
+                                            .min_w_0(),
                                     )
                                     .child(key("⌘D", c)),
                             )
-                            .child(
-                                div()
-                                    .id("deadline-preview")
-                                    .role(Role::Status)
-                                    .aria_label(hint.clone())
-                                    .pl(px(1.))
-                                    .text_size(px(12.))
-                                    .text_color(color)
-                                    .child(hint),
-                            ),
+                            .when(deadline_focused || deadline != Ok(None), |s| {
+                                s.child(
+                                    div()
+                                        .id("deadline-preview")
+                                        .role(Role::Status)
+                                        .aria_label(hint.clone())
+                                        .pl(px(38.))
+                                        .text_size(px(12.))
+                                        .text_color(color)
+                                        .child(hint),
+                                )
+                            }),
                     ),
             )
             .child(

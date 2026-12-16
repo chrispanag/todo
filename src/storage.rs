@@ -1,4 +1,4 @@
-use crate::model::{Key, List, Record, Todo, TodoView, Undo};
+use crate::model::{Key, List, Record, Subtask, Todo, TodoView, Undo};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -77,12 +77,12 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
         let schema_version =
             |db: &Connection| db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        if schema_version(&db)? != 2 {
+        if schema_version(&db)? != 3 {
             // Another process may have created the schema while we waited for the lock.
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version = schema_version(&tx)?;
             ensure!(
-                (0..=2).contains(&version),
+                (0..=3).contains(&version),
                 "Unsupported Todos database version {version}."
             );
             if version == 0 {
@@ -90,6 +90,9 @@ impl Store {
             }
             if version < 2 {
                 tx.execute_batch(include_str!("views.sql"))?;
+            }
+            if version < 3 {
+                tx.execute_batch(include_str!("subtasks.sql"))?;
             }
             tx.commit()?;
         }
@@ -148,12 +151,14 @@ impl Store {
         // an edit in the destination invalidates the old undo chain here.
         let mut stale = HashSet::new();
         for entry in &list.history {
-            if let Undo::Transfer { key, .. } = entry {
-                let unchanged = self.db.prepare_cached(
-                    "SELECT 1 FROM todos WHERE id=?1 AND revision=?2 AND view_name=?3 AND deleted=0",
-                )?.exists(params![key.id, key.revision, view.other().name()])?;
-                if !unchanged {
-                    stale.insert(key.id);
+            if let Undo::Transfer { keys, .. } = entry {
+                for key in keys {
+                    let unchanged = self.db.prepare_cached(
+                        "SELECT 1 FROM todos WHERE id=?1 AND revision=?2 AND view_name=?3 AND deleted=0",
+                    )?.exists(params![key.id, key.revision, view.other().name()])?;
+                    if !unchanged {
+                        stale.insert(key.id);
+                    }
                 }
             }
         }
@@ -187,7 +192,7 @@ impl Store {
 
     fn read_view(&self, view: TodoView) -> Result<Vec<Record>> {
         let mut stmt = self.db.prepare(
-            "SELECT position, id, revision, title, description, deadline, done
+            "SELECT position, id, revision, title, description, deadline, done, parent_id
              FROM todos WHERE view_name = ?1 AND deleted = 0 ORDER BY position",
         )?;
         let mut rows = stmt.query([view.name()])?;
@@ -205,6 +210,7 @@ impl Store {
                     description: row.get(4)?,
                     deadline: deadline.as_deref().map(serde_json::from_str).transpose()?,
                     done: row.get(6)?,
+                    parent: row.get(7)?,
                 },
             });
         }
@@ -216,43 +222,114 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let key = match (expected, value) {
-            (None, Some(todo)) => insert(&tx, self.view, todo)?,
-            (None, None) => bail!("Missing todo to delete."),
-            (Some(key), value) => {
-                // A tombstone retains identity and ordering. The old text is
-                // needed only by the in-memory undo stack.
-                let empty = Todo::default();
-                let todo = value.unwrap_or(&empty);
-                let changed = tx.execute(
-                    "UPDATE todos SET title=?1, description=?2, deadline=?3, done=?4,
-                                      deleted=?5, revision=revision+1
-                     WHERE id=?6 AND revision=?7 AND view_name=?8",
-                    params![
-                        todo.title,
-                        todo.description,
-                        todo.deadline
-                            .map(|d| serde_json::to_string(&d))
-                            .transpose()?,
-                        todo.done,
-                        value.is_none(),
-                        key.id,
-                        key.revision,
-                        self.view.name(),
-                    ],
-                )?;
-                ensure!(
-                    changed == 1,
-                    "This todo changed elsewhere. Reopen it to see the latest version."
-                );
-                Key {
-                    revision: key.revision + 1,
-                    ..key
-                }
-            }
-        };
+        let key = write_row(&tx, self.view, expected, value)?;
+        if value.is_none_or(|t| t.parent.is_some()) {
+            check_hierarchy(&tx)?;
+        }
         tx.commit()?;
         Ok(key)
+    }
+
+    pub fn nest(&mut self, list: &mut List, source: Key, parent: Key) -> Result<()> {
+        let index = |key: Key| {
+            list.index(key.id)
+                .filter(|&i| list.items[i].key == key)
+                .context("This todo changed. Try moving it again.")
+        };
+        let (from, to) = (index(source)?, index(parent)?);
+        ensure!(
+            list.can_nest(from, to),
+            "Choose a different parent outside this todo’s subtasks."
+        );
+        let mut todo = list.items[from].todo.clone();
+        todo.parent = Some(parent.id);
+        // Check both ends of a drop. The parent's new revision also invalidates
+        // an old transfer undo that would leave its new child in the other list.
+        let target = list.items[to].todo.clone();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let child = write_row(&tx, self.view, Some(source), Some(&todo))?;
+        let parent = write_row(&tx, self.view, Some(parent), Some(&target))?;
+        check_hierarchy(&tx)?;
+        tx.commit()?;
+        list.apply_batch(vec![(child, Some(todo)), (parent, Some(target))]);
+        Ok(())
+    }
+
+    /// Save a draft and its direct children together. Removing a link in
+    /// Details promotes the child. Deleting a todo lifts children one level.
+    pub fn save_details(
+        &mut self,
+        list: &mut List,
+        expected: Option<Key>,
+        value: Option<Todo>,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
+        let original = expected
+            .map(|key| {
+                list.index(key.id)
+                    .map(|i| &list.items[i])
+                    .filter(|r| r.key == key)
+                    .context("This todo changed elsewhere.")
+            })
+            .transpose()?;
+        let previous = original
+            .map(|r| list.subtasks(r.key.id))
+            .unwrap_or_default();
+        if original.map(|r| &r.todo) == value.as_ref() && previous == subtasks {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = write_row(&tx, self.view, expected, value.as_ref())?;
+        let deleting = value.is_none();
+        let mut changes = vec![(key, value)];
+        let mut retained = HashSet::new();
+        for draft in subtasks {
+            let title = draft.title.trim();
+            ensure!(!title.is_empty(), "Enter a subtask title.");
+            let existing = if let Some(id) = draft.id {
+                ensure!(retained.insert(id), "Duplicate subtask.");
+                Some(
+                    list.index(id)
+                        .map(|i| &list.items[i])
+                        .filter(|r| r.todo.parent == Some(key.id))
+                        .context("This subtask changed elsewhere.")?,
+                )
+            } else {
+                None
+            };
+            let todo = Todo {
+                parent: Some(key.id),
+                title: title.into(),
+                done: draft.done,
+                ..existing.map(|r| r.todo.clone()).unwrap_or_default()
+            };
+            if existing.is_none_or(|r| r.todo != todo) {
+                let saved = write_row(&tx, self.view, existing.map(|r| r.key), Some(&todo))?;
+                changes.push((saved, Some(todo)));
+            }
+        }
+        for child in list
+            .items
+            .iter()
+            .filter(|r| r.todo.parent == Some(key.id) && !retained.contains(&r.key.id))
+        {
+            let mut todo = child.todo.clone();
+            todo.parent = if deleting {
+                original.and_then(|r| r.todo.parent)
+            } else {
+                None
+            };
+            let saved = write_row(&tx, self.view, Some(child.key), Some(&todo))?;
+            changes.push((saved, Some(todo)));
+        }
+        check_hierarchy(&tx)?;
+        tx.commit()?;
+        list.apply_batch(changes);
+        Ok(())
     }
 
     /// Rotate only the affected slots. SQLite allocates positive rowids for
@@ -315,60 +392,84 @@ impl Store {
             .index(key.id)
             .filter(|&i| list.items[i].key == key)
             .context("This todo changed. Try moving it again.")?;
-        let saved = self.change_view(key, to, None)?;
-        list.apply_transfer(index, saved);
-        self.last_transfer = Some(saved.id);
+        let keys: Vec<_> = list
+            .branch(index)
+            .iter()
+            .map(|&i| list.items[i].key)
+            .collect();
+        let saved = self.change_view(&keys, to, None)?;
+        list.apply_transfer(saved);
+        self.last_transfer = Some(key.id);
         Ok(())
     }
 
     fn change_view(
         &mut self,
-        key: Key,
+        keys: &[Key],
         to: TodoView,
-        restore_position: Option<i64>,
-    ) -> Result<Key> {
+        restore: Option<&[Record]>,
+    ) -> Result<Vec<Key>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Append after all occupied slots. Undo restores the original gap.
-        let position = tx
-            .query_row(
-                "UPDATE todos SET view_name=?1, revision=revision+1,
-                 position=coalesce(?2, (SELECT max(position) + 1 FROM todos))
-             WHERE id=?3 AND revision=?4 AND position=?5 AND view_name=?6 AND deleted=0
-             RETURNING position",
-                params![
-                    to.name(),
-                    restore_position,
-                    key.id,
-                    key.revision,
-                    key.position,
-                    to.other().name()
-                ],
-                |row| row.get(0),
-            )
-            .optional()?
-            .context("This todo changed elsewhere. Check the latest list.")?;
+        let mut saved = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            // Only the branch root is appended and detached. Descendants can
+            // keep their slots since positions are global to both views.
+            let position = if let Some(rows) = restore {
+                Some(rows[i].key.position)
+            } else {
+                (i != 0).then_some(key.position)
+            };
+            let position = tx
+                .query_row(
+                    "UPDATE todos SET view_name=?1, revision=revision+1,
+                 position=coalesce(?2, (SELECT max(position) + 1 FROM todos)),
+                 parent_id=CASE WHEN ?7 THEN ?8 ELSE parent_id END
+                 WHERE id=?3 AND revision=?4 AND position=?5 AND view_name=?6 AND deleted=0
+                 RETURNING position",
+                    params![
+                        to.name(),
+                        position,
+                        key.id,
+                        key.revision,
+                        key.position,
+                        to.other().name(),
+                        i == 0,
+                        restore.and_then(|rows| rows[0].todo.parent)
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("This todo changed elsewhere. Check the latest list.")?;
+            saved.push(Key {
+                position,
+                revision: key.revision + 1,
+                ..*key
+            });
+        }
+        check_hierarchy(&tx)?;
         tx.commit()?;
-        Ok(Key {
-            position,
-            revision: key.revision + 1,
-            ..key
-        })
+        Ok(saved)
     }
 
     pub fn undo(&mut self, list: &mut List) -> Result<()> {
         match list.history.last() {
-            Some(Undo::Transfer {
-                key,
-                original_position,
-                ..
-            }) => {
-                let saved = self.change_view(*key, self.view, Some(*original_position))?;
+            Some(Undo::Transfer { keys, before }) => {
+                let saved = self.change_view(keys, self.view, Some(before))?;
                 list.apply_undo(saved);
             }
-            Some(Undo::Write { key, before, .. }) => {
-                let saved = self.write(Some(*key), before.as_ref())?;
+            Some(Undo::Write { keys, before, .. }) => {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let saved = keys
+                    .iter()
+                    .zip(before)
+                    .map(|(&key, todo)| write_row(&tx, self.view, Some(key), todo.as_ref()))
+                    .collect::<Result<_>>()?;
+                check_hierarchy(&tx)?;
+                tx.commit()?;
                 list.apply_undo(saved);
             }
             Some(Undo::Move(path)) => {
@@ -381,8 +482,26 @@ impl Store {
     }
 
     pub fn export(&mut self, mut writer: impl Write) -> Result<()> {
-        let items = self.load()?;
-        let todos: Vec<_> = items.iter().map(|record| &record.todo).collect();
+        #[derive(serde::Serialize)]
+        struct Export<'a> {
+            #[serde(flatten)]
+            todo: &'a Todo,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            subtasks: Vec<Export<'a>>,
+        }
+        let list = List::new(self.load()?);
+        let mut branches = std::collections::HashMap::<_, Vec<Export>>::new();
+        for row in list.outline().into_iter().rev() {
+            let item = &list.items[row.index];
+            let mut subtasks = branches.remove(&Some(item.key.id)).unwrap_or_default();
+            subtasks.reverse();
+            branches.entry(item.todo.parent).or_default().push(Export {
+                todo: &item.todo,
+                subtasks,
+            });
+        }
+        let mut todos = branches.remove(&None).unwrap_or_default();
+        todos.reverse();
         serde_json::to_writer_pretty(&mut writer, &todos)?;
         writeln!(writer)?;
         writer.flush()?;
@@ -390,13 +509,80 @@ impl Store {
     }
 }
 
+// A foreign key alone would allow tombstones, parents in the other list
+// and cycles. Check the final tree under the write lock, including undo and
+// changes from other windows that haven't reached the local list yet.
+fn check_hierarchy(db: &Connection) -> Result<()> {
+    let valid: bool = db.query_row(
+        "WITH RECURSIVE visible(id, view_name) AS (
+           SELECT id, view_name FROM todos WHERE deleted=0 AND parent_id IS NULL
+           UNION ALL
+           SELECT t.id, t.view_name FROM todos t JOIN visible p
+             ON t.parent_id=p.id AND t.view_name=p.view_name WHERE t.deleted=0
+         )
+         SELECT (SELECT count(*) FROM visible) = (SELECT count(*) FROM todos WHERE deleted=0)",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        valid,
+        "The subtask hierarchy changed. Check the latest list."
+    );
+    Ok(())
+}
+
+fn write_row(
+    db: &Connection,
+    view: TodoView,
+    expected: Option<Key>,
+    value: Option<&Todo>,
+) -> Result<Key> {
+    let key = match (expected, value) {
+        (None, Some(todo)) => insert(db, view, todo)?,
+        (None, None) => bail!("Missing todo to delete."),
+        (Some(key), value) => {
+            // A tombstone retains identity and ordering. The old text is
+            // needed only by the in-memory undo stack.
+            let empty = Todo::default();
+            let todo = value.unwrap_or(&empty);
+            let changed = db.execute(
+                "UPDATE todos SET title=?1, description=?2, deadline=?3, done=?4,
+                                      deleted=?5, parent_id=?9, revision=revision+1
+                     WHERE id=?6 AND revision=?7 AND view_name=?8",
+                params![
+                    todo.title,
+                    todo.description,
+                    todo.deadline
+                        .map(|d| serde_json::to_string(&d))
+                        .transpose()?,
+                    todo.done,
+                    value.is_none(),
+                    key.id,
+                    key.revision,
+                    view.name(),
+                    todo.parent,
+                ],
+            )?;
+            ensure!(
+                changed == 1,
+                "This todo changed elsewhere. Reopen it to see the latest version."
+            );
+            Key {
+                revision: key.revision + 1,
+                ..key
+            }
+        }
+    };
+    Ok(key)
+}
+
 fn insert(db: &Connection, view: TodoView, todo: &Todo) -> Result<Key> {
     let id = Uuid::new_v4();
     let position = db.prepare_cached(
-        "INSERT INTO todos (id, title, description, deadline, done, view_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO todos (id, title, description, deadline, done, view_name, parent_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?.insert(params![
         id, todo.title, todo.description,
-        todo.deadline.map(|d| serde_json::to_string(&d)).transpose()?, todo.done, view.name(),
+        todo.deadline.map(|d| serde_json::to_string(&d)).transpose()?, todo.done, view.name(), todo.parent,
     ])?;
     Ok(Key {
         id,

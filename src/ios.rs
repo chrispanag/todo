@@ -1,7 +1,7 @@
 //! Swift owns one session on the main actor. Only UTF-8 strings and an opaque
 //! handle cross the ABI. See ios/Todos/Todos.h for the ownership contract.
 use crate::{
-    model::{Deadline, List, Record, SearchResults, Todo, TodoView, Urgency},
+    model::{Deadline, List, OutlineRow, SearchResults, Subtask, Todo, TodoView, Urgency},
     storage::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -44,6 +44,12 @@ enum Action {
         title: String,
         description: String,
         deadline: Option<String>,
+        subtasks: Option<Vec<Subtask>>,
+        promote: Option<bool>,
+    },
+    Nest {
+        id: Uuid,
+        parent: Uuid,
     },
     Toggle {
         id: Uuid,
@@ -83,7 +89,12 @@ impl Due {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Row<'a> {
+    parent: Option<Uuid>,
+    depth: usize,
+    completed_section: bool,
+    subtasks: Vec<Subtask>,
     id: Uuid,
     title: &'a str,
     description: &'a str,
@@ -92,8 +103,17 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    fn new(record: &'a Record, now: NaiveDateTime) -> Self {
+    fn new(list: &'a List, row: OutlineRow, now: NaiveDateTime) -> Self {
+        let record = &list.items[row.index];
         Self {
+            depth: row.depth,
+            parent: record.todo.parent,
+            completed_section: row.completed_section,
+            subtasks: row
+                .children
+                .iter()
+                .map(|&i| Subtask::from(&list.items[i]))
+                .collect(),
             id: record.key.id,
             title: &record.todo.title,
             description: &record.todo.description,
@@ -169,6 +189,8 @@ impl Session {
                 title,
                 description,
                 deadline,
+                subtasks,
+                promote,
             } => {
                 let index = id.map(|id| self.index(id)).transpose()?;
                 let title = title.trim().to_owned();
@@ -177,12 +199,21 @@ impl Session {
                 let due = Deadline::parse(deadline.as_deref().unwrap_or(""), now)
                     .map_err(anyhow::Error::msg)?;
                 let todo = Todo {
+                    parent: index
+                        .and_then(|i| self.list.items[i].todo.parent)
+                        .filter(|_| !promote.unwrap_or(false)),
                     title,
                     description: description.trim().to_owned(),
                     deadline: due,
                     done: index.is_some_and(|i| self.list.items[i].todo.done),
                 };
-                self.write(index, Some(todo))?;
+                let key = index.map(|i| self.list.items[i].key);
+                if let Some(subtasks) = subtasks {
+                    self.store
+                        .save_details(&mut self.list, key, Some(todo), &subtasks)?;
+                } else {
+                    self.write(index, Some(todo))?;
+                }
                 reveal = id.or_else(|| self.list.selected_id());
             }
             Action::Toggle { id } => {
@@ -192,8 +223,15 @@ impl Session {
                 self.write(Some(i), Some(todo))?;
             }
             Action::Delete { id } => {
-                let i = self.index(id)?;
-                self.write(Some(i), None)?;
+                let key = self.list.items[self.index(id)?].key;
+                self.store
+                    .save_details(&mut self.list, Some(key), None, &[])?;
+            }
+            Action::Nest { id, parent } => {
+                let key = self.list.items[self.index(id)?].key;
+                let parent = self.list.items[self.index(parent)?].key;
+                self.store.nest(&mut self.list, key, parent)?;
+                reveal = Some(id);
             }
             Action::Move { id, to } => {
                 let path = self
@@ -212,15 +250,19 @@ impl Session {
                 reveal = self.list.selected_id();
             }
         }
-        let items = if query.trim().is_empty() {
-            self.list.items.iter().map(|r| Row::new(r, now)).collect()
-        } else {
-            SearchResults::new(&self.list, &query, None)
-                .hits
-                .iter()
-                .map(|hit| Row::new(&self.list.items[hit.index], now))
-                .collect()
-        };
+        let mut rows = self.list.outline();
+        if !query.trim().is_empty() {
+            let hits = SearchResults::new(&self.list, &query, None);
+            let mut matched = vec![false; self.list.items.len()];
+            for hit in hits.hits {
+                matched[hit.index] = true;
+            }
+            rows.retain(|row| matched[row.index]);
+        }
+        let items = rows
+            .into_iter()
+            .map(|row| Row::new(&self.list, row, now))
+            .collect();
         Ok(serde_json::to_string(&Snapshot {
             view: self.store.view(),
             items,

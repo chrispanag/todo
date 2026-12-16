@@ -1,5 +1,7 @@
 mod deadline_input;
+mod outline;
 mod search;
+pub use outline::{OutlineRow, Subtask};
 
 pub use search::SearchResults;
 
@@ -33,6 +35,8 @@ impl TodoView {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Todo {
+    #[serde(skip)]
+    pub parent: Option<Uuid>,
     pub title: String,
     pub description: String,
     pub deadline: Option<Deadline>,
@@ -142,23 +146,21 @@ pub struct Record {
 #[derive(Debug)]
 pub enum Undo {
     Write {
-        key: Key,
-        before: Option<Todo>,
+        keys: Vec<Key>,
+        before: Vec<Option<Todo>>,
         previous_selection: Option<Uuid>,
     },
     Move(Vec<Key>),
     Transfer {
-        key: Key,
-        original_position: i64,
-        before: Todo,
+        keys: Vec<Key>,
+        before: Vec<Record>,
     },
 }
 
 impl Undo {
     fn keys_mut(&mut self) -> &mut [Key] {
         match self {
-            Self::Write { key, .. } | Self::Transfer { key, .. } => std::slice::from_mut(key),
-            Self::Move(path) => path,
+            Self::Write { keys, .. } | Self::Transfer { keys, .. } | Self::Move(keys) => keys,
         }
     }
 }
@@ -174,7 +176,9 @@ pub struct List {
 impl List {
     pub fn new(items: Vec<Record>) -> Self {
         Self {
-            selected: items.iter().position(|item| !item.todo.done),
+            selected: items
+                .iter()
+                .position(|item| item.todo.parent.is_none() && !item.todo.done),
             items,
             ..Self::default()
         }
@@ -208,58 +212,65 @@ impl List {
         let current = by_id(&items);
         let changed =
             |key: &Key| stale.contains(&key.id) || previous.get(&key.id) != current.get(&key.id);
-        // If a move can no longer be undone, older moves that depend on the
-        // same slots cannot be replayed safely. Unrelated text edits still can.
-        let mut blocked = HashSet::new();
+        let lost_parent = |todo: &Todo| {
+            todo.parent
+                .is_some_and(|id| previous.contains_key(&id) && !current.contains_key(&id))
+        };
+        // A stale batch invalidates older edits to any of its rows. A stale
+        // reorder only blocks earlier moves that depend on the same slots.
+        let mut blocked_edits = HashSet::new();
+        let mut blocked_moves = HashSet::new();
         self.history.reverse();
-        self.history.retain(|entry| match entry {
-            Undo::Write { key, .. } | Undo::Transfer { key, .. } => !changed(key),
-            Undo::Move(path) => {
-                if path
-                    .iter()
-                    .any(|key| changed(key) || blocked.contains(&key.id))
-                {
-                    blocked.extend(path.iter().map(|key| key.id));
-                    false
-                } else {
-                    true
+        self.history.retain(|entry| {
+            let (keys, missing_parent) = match entry {
+                Undo::Write { keys, before, .. } => {
+                    (keys, before.iter().flatten().any(lost_parent))
                 }
+                Undo::Transfer { keys, before } => {
+                    (keys, before.iter().any(|r| lost_parent(&r.todo)))
+                }
+                Undo::Move(keys) => (keys, false),
+            };
+            let moving = matches!(entry, Undo::Move(_));
+            if missing_parent
+                || keys.iter().any(|key| {
+                    changed(key)
+                        || blocked_edits.contains(&key.id)
+                        || moving && blocked_moves.contains(&key.id)
+                })
+            {
+                let blocked = if moving {
+                    &mut blocked_moves
+                } else {
+                    &mut blocked_edits
+                };
+                blocked.extend(keys.iter().map(|key| key.id));
+                return false;
             }
+            true
         });
         self.history.reverse();
         self.items = items;
         self.selected = selection
             .and_then(|id| self.index(id))
-            .filter(|&i| self.completed_expanded || !self.items[i].todo.done)
-            .or_else(|| self.items.iter().position(|item| !item.todo.done))
+            .filter(|&i| self.completed_expanded || !self.in_completed(i))
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|item| item.todo.parent.is_none() && !item.todo.done)
+            })
             .or_else(|| (self.completed_expanded && !self.items.is_empty()).then_some(0));
     }
 
-    pub fn open_count(&self) -> usize {
-        self.items.iter().filter(|item| !item.todo.done).count()
-    }
-
-    /// Only visible rows participate in keyboard navigation and scrolling.
-    pub fn order(&self) -> Vec<usize> {
-        self.ordered_indices(self.completed_expanded).collect()
-    }
-
-    fn ordered_indices(&self, include_completed: bool) -> impl Iterator<Item = usize> + '_ {
-        let indices = 0..self.items.len();
-        let open = indices.clone().filter(|&i| !self.items[i].todo.done);
-        let completed = indices.filter(move |&i| include_completed && self.items[i].todo.done);
-        open.chain(completed)
-    }
-
     pub fn toggle_completed(&mut self) {
-        if self.items.iter().all(|item| !item.todo.done) {
+        if self.completed_count() == 0 {
             return;
         }
         self.completed_expanded = !self.completed_expanded;
-        if !self.completed_expanded && self.selected.is_some_and(|i| self.items[i].todo.done) {
-            self.selected = self.items.iter().rposition(|item| !item.todo.done);
+        if !self.completed_expanded && self.selected.is_some_and(|i| self.in_completed(i)) {
+            self.selected = self.order().last().copied();
         } else if self.selected.is_none() && self.completed_expanded {
-            self.selected = Some(0);
+            self.selected = self.order().first().copied();
         }
     }
 
@@ -276,14 +287,16 @@ impl List {
     /// Ordered from the dragged row through the slot it will occupy. Rows in
     /// the other section (even if interleaved on disk) keep their slots.
     pub fn move_path(&self, from: usize, to: usize) -> Option<Vec<Key>> {
-        let done = self.items.get(from)?.todo.done;
-        if from == to || self.items.get(to)?.todo.done != done || (done && !self.completed_expanded)
+        let source = &self.items.get(from)?.todo;
+        if from == to
+            || !source.sibling_of(&self.items.get(to)?.todo)
+            || (!self.completed_expanded && self.in_completed(from))
         {
             return None;
         }
         let mut path: Vec<_> = self.items[from.min(to)..=from.max(to)]
             .iter()
-            .filter(|r| r.todo.done == done)
+            .filter(|r| source.sibling_of(&r.todo))
             .map(|r| r.key)
             .collect();
         if from > to {
@@ -294,7 +307,11 @@ impl List {
 
     pub fn step_path(&self, offset: isize) -> Option<Vec<Key>> {
         let from = self.selected?;
-        let order = self.order();
+        let order: Vec<_> = self
+            .order()
+            .into_iter()
+            .filter(|&i| self.items[from].todo.sibling_of(&self.items[i].todo))
+            .collect();
         let row = order.iter().position(|&i| i == from)?;
         self.move_path(from, *order.get(row.checked_add_signed(offset)?)?)
     }
@@ -313,7 +330,7 @@ impl List {
         }
         self.items.sort_by_key(|r| r.key.position);
         self.selected = self.index(moved);
-        if self.selected.is_some_and(|i| self.items[i].todo.done) {
+        if self.selected.is_some_and(|i| self.in_completed(i)) {
             self.completed_expanded = true;
         }
         for key in self.history.iter_mut().flat_map(Undo::keys_mut) {
@@ -326,51 +343,68 @@ impl List {
         }
     }
 
-    /// Apply one successful write. Failed writes never mutate the UI or undo history.
     pub fn apply(&mut self, key: Key, value: Option<Todo>) {
+        self.apply_batch(vec![(key, value)]);
+    }
+
+    /// Publish an entire editor save as a single undo step after commit.
+    /// The first change is the todo the user acted on.
+    pub(crate) fn apply_batch(&mut self, changes: Vec<(Key, Option<Todo>)>) {
         let previous_selection = self.selected_id();
-        let before = if let Some(todo) = value {
-            let (i, old) = self.put(Record { key, todo });
-            self.selected = if old.as_ref().is_some_and(|t| !t.done) && self.items[i].todo.done {
-                // Stay in the open section, even when Completed is expanded.
-                (i + 1..self.items.len())
-                    .find(|&j| !self.items[j].todo.done)
-                    .or_else(|| self.items[..i].iter().rposition(|item| !item.todo.done))
-            } else {
-                Some(i)
-            };
-            old
+        let id = changes[0].0.id;
+        let old_index = self.index(id);
+        let finishing = old_index.is_some_and(|i| !self.items[i].todo.done)
+            && changes[0]
+                .1
+                .as_ref()
+                .is_some_and(|t| t.parent.is_none() && t.done);
+        let leaving = finishing || changes[0].1.is_none();
+        let old_pos = if leaving {
+            self.order().iter().position(|&i| Some(i) == old_index)
         } else {
-            let i = self.index(key.id).unwrap();
-            Some(self.remove(i).todo)
+            None
         };
+        let mut keys = Vec::new();
+        let mut before = Vec::new();
+        for (key, value) in changes {
+            let old = match value {
+                Some(todo) => self.put(Record { key, todo }).1,
+                None => Some(self.items.remove(self.index(key.id).unwrap()).todo),
+            };
+            keys.push(key);
+            before.push(old);
+        }
+        if leaving {
+            let order = self.ordered_indices(!finishing && self.completed_expanded);
+            self.selected = old_pos
+                .and_then(|pos| order.get(pos))
+                .or(order.last())
+                .copied();
+        } else {
+            self.select_result(id);
+        }
         self.history.push(Undo::Write {
-            key,
+            keys,
             before,
             previous_selection,
         });
     }
 
-    fn remove(&mut self, index: usize) -> Record {
-        let pos = self.order().iter().position(|&i| i == index);
-        let removed = self.items.remove(index);
-        let order = self.order();
-        self.selected = pos.and_then(|i| order.get(i)).or(order.last()).copied();
-        removed
-    }
-
-    pub(crate) fn apply_transfer(&mut self, index: usize, key: Key) {
+    pub(crate) fn apply_transfer(&mut self, keys: Vec<Key>) {
         let selected = self.selected_id();
-        let removed = self.remove(index);
-        // A drag can start on a different row from the keyboard selection.
-        if let Some(i) = selected.and_then(|id| self.index(id)) {
-            self.selected = Some(i);
-        }
-        self.history.push(Undo::Transfer {
-            key,
-            original_position: removed.key.position,
-            before: removed.todo,
+        let pos = self
+            .order()
+            .iter()
+            .position(|&i| self.items[i].key.id == keys[0].id);
+        let before = keys
+            .iter()
+            .map(|key| self.items.remove(self.index(key.id).unwrap()))
+            .collect();
+        self.selected = selected.and_then(|id| self.index(id)).or_else(|| {
+            let order = self.order();
+            pos.and_then(|i| order.get(i)).or(order.last()).copied()
         });
+        self.history.push(Undo::Transfer { keys, before });
     }
 
     fn put(&mut self, item: Record) -> (usize, Option<Todo>) {
@@ -389,35 +423,40 @@ impl List {
         }
     }
 
-    pub fn apply_undo(&mut self, key: Key) {
-        let (expected, before, previous_selection) = match self.history.pop() {
+    pub fn apply_undo(&mut self, keys: Vec<Key>) {
+        let (before, previous_selection) = match self.history.pop() {
             Some(Undo::Write {
-                key,
                 before,
                 previous_selection,
-            }) => (key, before, previous_selection),
-            Some(Undo::Transfer { key, before, .. }) => (key, Some(before), None),
+                ..
+            }) => (before, previous_selection),
+            Some(Undo::Transfer { before, .. }) => {
+                (before.into_iter().map(|r| Some(r.todo)).collect(), None)
+            }
             _ => unreachable!("expected a saved todo change"),
         };
-        debug_assert_eq!(expected.id, key.id);
-        self.selected = if let Some(todo) = before {
-            Some(self.put(Record { key, todo }).0)
+        let selection = if before[0].is_some() {
+            Some(keys[0].id)
         } else {
-            self.items.remove(self.index(key.id).unwrap());
-            previous_selection.and_then(|id| self.index(id))
+            previous_selection
         };
-        // Undo is itself a new revision. Earlier local actions on this todo
-        // now expect that revision, even if other todos were edited in between.
-        for previous in self
-            .history
-            .iter_mut()
-            .flat_map(Undo::keys_mut)
-            .filter(|k| k.id == key.id)
-        {
-            *previous = key;
+        let updated: HashMap<_, _> = keys.iter().map(|&k| (k.id, k)).collect();
+        for (key, value) in keys.into_iter().zip(before) {
+            if let Some(todo) = value {
+                self.put(Record { key, todo });
+            } else {
+                self.items.remove(self.index(key.id).unwrap());
+            }
         }
-        if self.selected.is_some_and(|i| self.items[i].todo.done) {
-            self.completed_expanded = true;
+        // Earlier actions on any of these todos now expect the new revision.
+        for key in self.history.iter_mut().flat_map(Undo::keys_mut) {
+            if let Some(&new) = updated.get(&key.id) {
+                *key = new;
+            }
+        }
+        self.selected = None;
+        if let Some(id) = selection {
+            self.select_result(id);
         }
     }
 }
@@ -693,10 +732,10 @@ mod tests {
     }
 
     fn undo(list: &mut List) {
-        let Some(Undo::Write { key, .. }) = list.history.last() else {
+        let Some(Undo::Write { keys, .. }) = list.history.last() else {
             panic!()
         };
-        list.apply_undo(next(*key));
+        list.apply_undo(vec![next(keys[0])]);
     }
 
     #[test]

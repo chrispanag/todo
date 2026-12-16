@@ -7,6 +7,14 @@ struct Draft: Identifiable {
     var description: String
     var deadline: String
     var resolved: Deadline?
+    var promote = false
+    var subtasks: [Child]
+    var newSubtask = ""
+
+    struct Child: Identifiable {
+        let id = UUID()
+        var value: Subtask
+    }
 
     init(original: Todo? = nil, title: String = "") {
         self.original = original
@@ -14,6 +22,7 @@ struct Draft: Identifiable {
         description = original?.description ?? ""
         deadline = original?.deadline?.input ?? ""
         resolved = original?.deadline
+        subtasks = original?.subtasks.map { Child(value: $0) } ?? []
     }
 }
 
@@ -28,10 +37,11 @@ struct TodoEditor: View {
     @State private var date = Date()
     @State private var timed = false
 
-    private enum Field { case title, description, deadline }
+    private enum Field { case title, description, deadline, subtask }
 
     private var valid: Bool {
         !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && deadlineError == nil
+            && draft.subtasks.allSatisfy { !$0.value.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     var body: some View {
@@ -44,9 +54,10 @@ struct TodoEditor: View {
                         .submitLabel(.next)
                         .onSubmit { focus = .description }
                     TextField("Add a description", text: $draft.description, axis: .vertical)
-                        .lineLimit(3...8)
+                        .lineLimit(1...8)
                         .focused($focus, equals: .description)
                         .accessibilityIdentifier("todoDescription")
+                    subtaskRows
                 }
                 Section("Deadline") {
                     HStack {
@@ -90,6 +101,9 @@ struct TodoEditor: View {
                             .font(.footnote.weight(.medium))
                     }
                 }
+                if draft.original?.parent != nil {
+                    Toggle("Make top-level", isOn: $draft.promote)
+                }
                 if let error = store.saveError {
                     Text(error).foregroundStyle(.red)
                 }
@@ -120,6 +134,55 @@ struct TodoEditor: View {
             .onChange(of: timed) { _, _ in applyPicker() }
         }
         .interactiveDismissDisabled()
+    }
+
+    @ViewBuilder private var subtaskRows: some View {
+        ForEach($draft.subtasks) { $child in
+            HStack {
+                Button {
+                    child.value.done.toggle()
+                } label: {
+                    Image(systemName: child.value.done ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(child.value.done ? Color.iris : Color.secondary)
+                }
+                .accessibilityLabel(child.value.done ? "Reopen subtask" : "Complete subtask")
+                TextField("Subtask title", text: $child.value.title)
+                    .foregroundStyle(child.value.done ? .secondary : .primary)
+                    .onSubmit { focus = .subtask }
+                let existing = child.value.id != nil
+                Button {
+                    draft.subtasks.removeAll { $0.id == child.id }
+                } label: {
+                    Image(systemName: existing ? "arrow.up.left" : "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityLabel(existing ? "Make top-level" : "Remove subtask")
+            }
+            .buttonStyle(.borderless)
+        }
+        HStack {
+            Button {
+                addSubtask()
+            } label: {
+                Image(systemName: "plus")
+                    .foregroundStyle(focus == .subtask ? Color.iris : Color.secondary)
+            }
+            .accessibilityLabel("Add subtask")
+            .buttonStyle(.borderless)
+            TextField("Add a subtask", text: $draft.newSubtask)
+                .focused($focus, equals: .subtask)
+                .submitLabel(.next)
+                .onSubmit { addSubtask() }
+        }
+    }
+
+    private func addSubtask() {
+        let title = draft.newSubtask.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty {
+            draft.subtasks.append(Draft.Child(value: Subtask(title: title)))
+            draft.newSubtask = ""
+        }
+        focus = .subtask
     }
 
     private func resolve(_ input: String) {
@@ -174,8 +237,12 @@ struct TodoEditor: View {
 
     private func save() {
         guard valid else { return }
+        var subtasks = draft.subtasks.map(\.value)
+        let pending = draft.newSubtask.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pending.isEmpty { subtasks.append(Subtask(title: pending)) }
         if store.perform(.save(id: draft.original?.id, title: draft.title,
-                               description: draft.description, deadline: draft.resolved?.input)) {
+                               description: draft.description, deadline: draft.resolved?.input,
+                               subtasks: subtasks, promote: draft.promote)) {
             store.saveError = nil
             onSave()
             dismiss()

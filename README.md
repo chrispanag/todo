@@ -8,7 +8,7 @@ Choose **Personal** or **Work** at the top of the window, or press **⌘1** or *
 
 New todos, search results, completed items, counts and undo history belong to the selected view. Switching closes search. If you leave a title unfinished in Quick Add, it comes back when you return to that view during the same session. Turn on Reduce Motion in system settings to switch instantly.
 
-**To move a todo on Mac**, drag its title or grip **right for Work** or **left for Personal**. Keep the mouse button down while the ring fills for 0.45 seconds. Release when the preview turns purple, even if the pointer has gone past the window edge. Releasing early, dragging back to the starting point or pressing **Esc** cancels the move. Vertical drags reorder the list.
+**To move a todo on Mac**, drag its title or grip **right for Work** or **left for Personal**. Keep the mouse button down while the ring fills for 0.45 seconds. Release when the preview turns purple, even if the pointer has gone past the window edge. Releasing early, dragging back to the starting point or pressing **Esc** cancels the move.
 
 You can still drag onto the other tab, including from search results. On a touchscreen, touch and hold the title first.
 
@@ -17,9 +17,19 @@ You can still drag onto the other tab, including from search results. On a touch
 
 The destination shows a checkmark and the current list stays open. The todo goes to the end of its section with its notes, deadline and completion status intact. Open the destination to see the last todo you moved. To put it back in its original spot, use **Undo** in the list it came from. Close search first if it's open.
 
+## Subtasks
+
+Open **Details** for a new todo or edit an existing one. **Add a subtask** is between the description and deadline. Type a title and press **Return** or **+** to add another. **Save** includes the last title you typed. You can rename and check off subtasks here too. **Cancel** discards the draft, and **Undo** reverses the whole save.
+
+To nest an existing todo, drag its title onto the highlighted row of another todo or subtask. On iPhone and iPad, touch and hold the title first. On Mac, drop in the middle of the row to nest, or at an edge when you see a line to reorder. Open a subtask and choose **Make top-level** to move it back out.
+
+Subtasks appear indented, with their own notes, deadlines and checkboxes. A parent shows how many of its direct subtasks are complete. The open and completed counts refer to top-level todos. Completing a parent puts the whole group under **Completed** and keeps each subtask's checkbox as it was.
+
+Reordering moves a todo among others with the same parent. Moving a todo to the other list takes its subtasks along. Deleting a todo moves its direct subtasks up one level.
+
 ## iPhone and iPad
 
-Tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry. **Details** keeps your title and lets you add a description and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
+Tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry. **Details** keeps your title and lets you add a description, subtasks and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
 
 Tap a circle to complete or reopen a todo. Tap the title to edit it, or swipe left to delete. Tap **Completed** to reveal finished todos. Search includes their titles and descriptions even when collapsed. Use the up/down arrows to show drag handles for reordering within each section. The curved arrow undoes saved changes until the app quits.
 
@@ -59,7 +69,7 @@ Press **⌘Z** repeatedly in the list to undo moves, additions, edits, deadline 
 | ↑ / ↓ | Select a todo | Move through text |
 | ⌥↑ / ⌥↓ | Move the selected todo up or down | |
 | ⇧⌘M | Move the selected todo to the other list | |
-| Return | Edit the selected todo | Save from the title or deadline, or insert a line break in the description |
+| Return | Edit the selected todo | Save from the title or deadline, insert a line break in the description, or add a subtask from **Add a subtask** |
 | Space | Mark done or reopen | Type a space |
 | ⇧⌘C | Show or hide completed todos | |
 | ⌘D | Edit the selected deadline | Select the deadline field |
@@ -113,7 +123,7 @@ target/release/todolist --view work --export-json > work-export.json
 
 Commands default to Personal so existing scripts keep targeting the same list. Use `--view work` or `--view personal` before the command to choose a list explicitly. Commands leave the app's selected view unchanged.
 
-The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos from the chosen list. It omits deleted items, IDs and revision history.
+The add command accepts one title and exits successfully only after commit. The JSON export includes open and completed todos from the chosen list. Parents include a nested `subtasks` array. The export omits deleted items, IDs and revision history.
 
 For a separate test list, set `TODOLIST_DATA_DIR` to a different folder when launching the executable.
 

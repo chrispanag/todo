@@ -131,12 +131,19 @@ impl Motion {
             return;
         }
         let Some(todo) = value else { return };
+        if todo.parent.is_some() {
+            // Checked subtasks stay in place under their parent.
+            return;
+        }
         let effect = match list.index(id) {
             None => Effect::Add,
             Some(i) if list.items[i].todo.done == todo.done => return,
             Some(_) if !todo.done => Effect::Add,
             Some(i) => {
-                let position = self.open_rows(list).take_while(|&j| j != i).count();
+                let position = self
+                    .open_rows(list)
+                    .take_while(|row| row.index != i)
+                    .count();
                 let height = scroll
                     .bounds_for_item(position)
                     .map_or(px(45.), |b| b.size.height);
@@ -231,14 +238,13 @@ impl Motion {
 
     // Only the visual list retains a checked row. Keyboard actions, undo and
     // persistence all use the new list from the instant the write succeeds.
-    pub(crate) fn open_rows<'a>(&'a self, list: &'a List) -> impl Iterator<Item = usize> + 'a {
-        (0..list.items.len()).filter(|&i| {
-            let item = &list.items[i];
-            !item.todo.done
-                || self
-                    .cues
-                    .iter()
-                    .any(|cue| cue.id == item.key.id && matches!(cue.effect, Effect::Check { .. }))
+    pub(crate) fn open_rows<'a>(
+        &'a self,
+        list: &'a List,
+    ) -> impl Iterator<Item = model::OutlineRow> + 'a {
+        list.outline().into_iter().filter(|row| {
+            !row.completed_section
+                || (row.depth == 0 && self.check(list.items[row.index].key.id).is_some())
         })
     }
 
@@ -476,11 +482,29 @@ mod tests {
         let selected = list.selected_id();
         assert!(motion.sample(at(90), selected, false));
         assert_eq!(list.order(), [2]);
-        assert_eq!(motion.open_rows(&list).collect::<Vec<_>>(), [0, 2, 3]);
+        assert_eq!(
+            motion
+                .open_rows(&list)
+                .map(|row| row.index)
+                .collect::<Vec<_>>(),
+            [0, 2, 3]
+        );
         assert!(motion.sample(at(375), selected, false));
-        assert_eq!(motion.open_rows(&list).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(
+            motion
+                .open_rows(&list)
+                .map(|row| row.index)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
         assert!(!motion.sample(at(460), selected, false));
-        assert_eq!(motion.open_rows(&list).collect::<Vec<_>>(), list.order());
+        assert_eq!(
+            motion
+                .open_rows(&list)
+                .map(|row| row.index)
+                .collect::<Vec<_>>(),
+            list.order()
+        );
     }
 
     #[test]
