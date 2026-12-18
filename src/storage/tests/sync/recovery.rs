@@ -141,10 +141,16 @@ fn restart_does_not_reset_a_bad_baseline_or_a_truncated_history() -> Result<()> 
         .store
         .db
         .execute("UPDATE sync_checkpoint SET baseline=x'00'", [])?;
-    phone = phone.restart()?;
-    assert!(phone.sync(&mut relay).is_err());
-    assert_eq!(phone.cursor()?, 1);
-    assert_eq!(phone.store.pending_changes()?, pending);
+    let observer = Store::open(phone.dir.path())?;
+    assert!(phone.restart().is_err());
+    assert_eq!(
+        observer
+            .db
+            .query_row("SELECT cursor FROM sync_checkpoint", [], |row| row
+                .get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(observer.pending_changes()?, pending);
     assert_eq!(relay.batches.len(), 1);
     Ok(())
 }

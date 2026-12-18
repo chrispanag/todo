@@ -1,0 +1,39 @@
+//! An append-only history of opaque, immutable batches. Cursors count batches
+//! from zero. The head is the next free slot, independent of provider tokens.
+use anyhow::Result;
+
+pub struct Page {
+    /// Exclusive end of the history observed for this request.
+    pub head: usize,
+    /// Contiguous batches starting at the requested cursor. May be empty
+    /// only at the head. The adapter chooses the page size.
+    pub batches: Vec<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendOutcome {
+    /// This exact ciphertext now occupies the slot, including on retry.
+    Accepted,
+    /// A competing writer already filled the slot with different bytes.
+    Conflict,
+}
+
+/// Bind each transport to one account and history. Fail requests if that
+/// identity changes, including while a request is in flight. Return errors
+/// for unavailable or missing history and ambiguous writes. The engine can
+/// safely resume on a later pass without guessing whether a write landed.
+pub trait Transport: Sync {
+    /// Stable, locally scoped identifier including the account, container and zone.
+    fn scope(&self) -> &str;
+
+    /// Fetch from an inclusive cursor, retaining history across app restarts.
+    fn fetch(&self, cursor: usize) -> impl Future<Output = Result<Page>> + Send;
+
+    /// Atomically append if the head equals cursor. Never overwrite a slot.
+    /// Both outcomes require that the occupied slot is readable on the next fetch.
+    fn append(
+        &mut self,
+        cursor: usize,
+        ciphertext: &[u8],
+    ) -> impl Future<Output = Result<AppendOutcome>> + Send;
+}

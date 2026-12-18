@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod changes;
 mod portable;
+pub mod sync;
 
 pub use changes::{Change, ChangeReceipt, PendingChange};
 
@@ -65,9 +66,10 @@ impl Store {
             return Err(error.into());
         }
         let mut db = Connection::open(path)?;
-        // Concurrent full-sync commits from the app and scripts can hold the
-        // writer slot in bursts. Allow the same wait for startup and writes.
-        db.busy_timeout(Duration::from_secs(2))?;
+        // A burst of durable commits from other connections can keep the
+        // writer slot busy for several seconds during startup or sync.
+        let lock_wait = Duration::from_secs(5);
+        db.busy_timeout(lock_wait)?;
         // Two first launches may both hold read locks while switching to WAL.
         // SQLite can return BUSY immediately instead of calling the busy handler.
         let start = Instant::now();
@@ -75,7 +77,7 @@ impl Store {
             match db.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0)) {
                 Err(e)
                     if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
-                        && start.elapsed() < Duration::from_secs(2) =>
+                        && start.elapsed() < lock_wait =>
                 {
                     thread::sleep(Duration::from_millis(10));
                 }

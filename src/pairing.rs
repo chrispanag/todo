@@ -28,7 +28,21 @@ impl SyncKey {
         Ok(Self(bytes))
     }
 
-    #[cfg(test)]
+    pub(crate) fn load() -> Result<Self> {
+        keychain::read(SERVICE)?.ok_or_else(|| anyhow!("Pair this device before syncing."))
+    }
+
+    // Local identifier only. Never send this fingerprint to the transport.
+    pub(crate) fn checkpoint_scope(&self, history: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::new()
+            .chain_update(b"todolist/checkpoint/v1\0")
+            .chain_update(history.as_bytes())
+            .chain_update(self.0.as_slice())
+            .finalize()
+            .into()
+    }
+
     pub(crate) fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&*self.0).into())
     }

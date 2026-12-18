@@ -29,9 +29,7 @@ impl Position {
     }
 }
 
-// Intentionally neither serializable nor printable. Pairing is simulated by
-// giving each endpoint its own copy, independently of the relay.
-#[derive(Clone)]
+// Intentionally neither serializable nor printable.
 pub(super) struct BatchKey(XChaCha20Poly1305);
 
 impl BatchKey {

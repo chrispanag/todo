@@ -1,8 +1,10 @@
-//! One local checkpoint per simulated database. Only the exact batch bytes
-//! travel to the relay. The baseline and revision receipts stay on disk here.
+//! Only the exact batch bytes travel to the transport. The baseline and
+//! revision receipts stay in the local database.
 use super::crypto::Position;
-use super::{Connection, PortableSnapshot, Result, State, Upload, ensure, params};
-use rusqlite::Transaction;
+use super::{State, Upload};
+use crate::model::portable::PortableSnapshot;
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 pub(super) struct Checkpoint {
     pub position: Position,
@@ -11,12 +13,29 @@ pub(super) struct Checkpoint {
 }
 
 impl Checkpoint {
-    // Only the test harness opts in. A normal app database has no sync table.
-    pub fn init(db: &mut Connection) -> Result<()> {
-        let tx = db.transaction()?;
+    // Create a checkpoint only on explicit enrollment. An existing checkpoint
+    // must match this account and key, even when its cursor is still zero.
+    pub fn init(db: &mut Connection, scope: &[u8]) -> Result<()> {
+        ensure!(scope.len() == 32, "invalid sync scope");
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if super::enrolled(&tx)? {
+            let matches: bool = tx.query_row(
+                "SELECT scope=?1 FROM sync_checkpoint WHERE singleton=1",
+                [scope],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                matches,
+                "sync checkpoint belongs to a different account or key"
+            );
+            Self::read(&tx)?;
+            tx.commit()?;
+            return Ok(());
+        }
         tx.execute_batch(
             "CREATE TABLE sync_checkpoint (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                scope BLOB NOT NULL CHECK(length(scope)=32),
                 cursor INTEGER NOT NULL CHECK(cursor>=0),
                 previous BLOB NOT NULL CHECK(length(previous)=16),
                 baseline BLOB NOT NULL,
@@ -26,11 +45,30 @@ impl Checkpoint {
              ) STRICT;",
         )?;
         tx.execute(
-            "INSERT INTO sync_checkpoint(singleton,cursor,previous,baseline) VALUES(1,0,zeroblob(16),?1)",
-            [serde_json::to_vec(&State::default().snapshot()?)?],
+            "INSERT INTO sync_checkpoint(singleton,scope,cursor,previous,baseline)
+             VALUES(1,?1,0,zeroblob(16),?2)",
+            params![scope, serde_json::to_vec(&State::default().snapshot()?)?],
+        )?;
+
+        // A restored snapshot can have no pending edits but still contains
+        // live rows and tombstones unknown to the empty sync baseline.
+        tx.execute_batch(
+            "INSERT INTO pending_changes(todo_id,revision)
+                SELECT id,revision FROM todos WHERE true
+                ON CONFLICT(todo_id) DO UPDATE SET revision=excluded.revision;
+             UPDATE change_tracking SET outline_pending=1 WHERE EXISTS(SELECT 1 FROM todos);",
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn cursor(db: &Connection) -> Result<usize> {
+        let cursor: i64 = db.query_row(
+            "SELECT cursor FROM sync_checkpoint WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(cursor)?)
     }
 
     pub fn read(db: &Connection) -> Result<Self> {
@@ -61,6 +99,10 @@ impl Checkpoint {
             }
         };
         let previous = row.get_ref(4)?.as_blob()?.try_into()?;
+        ensure!(
+            cursor != 0 || (previous == [0; 16] && base.rows.is_empty()),
+            "invalid initial sync checkpoint"
+        );
         Ok(Self {
             position: Position { cursor, previous },
             base,
