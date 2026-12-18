@@ -484,16 +484,55 @@ extern "C" fn todos_sync_mode() -> i32 {
     }
 }
 
-// Swift dispatches this onto a background queue with no UI session handle.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn todos_sync_notification(folder: *const c_char) -> i32 {
+    let Ok(folder) = unsafe { CStr::from_ptr(folder) }.to_str() else {
+        return -1;
+    };
+    let Ok(store) = Store::open(Path::new(folder)) else {
+        return -1;
+    };
+    if !crate::cloudkit::automatic::due(&store, false) {
+        return 0;
+    }
+    match pollster::block_on(crate::cloudkit::manual::automatic(|| Ok(store))) {
+        Ok(changed) => i32::from(changed),
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn todos_sync_due(session: *const Session, activated: i32) -> i32 {
+    let session = unsafe { &*session };
+    i32::from(crate::cloudkit::automatic::due(
+        &session.store,
+        activated != 0,
+    ))
+}
+
+// Swift dispatches these onto a background queue with no UI session handle.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn todos_sync_now(folder: *const c_char) -> *mut c_char {
+    unsafe { sync_folder(folder, false) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn todos_sync_automatic(folder: *const c_char) -> *mut c_char {
+    unsafe { sync_folder(folder, true) }
+}
+
+unsafe fn sync_folder(folder: *const c_char, automatic: bool) -> *mut c_char {
     let Ok(folder) = unsafe { CStr::from_ptr(folder) }.to_str() else {
         return string("Invalid todo folder.".into());
     };
-    match pollster::block_on(crate::cloudkit::manual::run(|| {
-        Store::open(Path::new(folder))
-    })) {
-        Ok(_) => ptr::null_mut(),
+    let open = || Store::open(Path::new(folder));
+    let result = if automatic {
+        pollster::block_on(crate::cloudkit::manual::automatic(open)).map(|_| ())
+    } else {
+        pollster::block_on(crate::cloudkit::manual::run(open)).map(|_| ())
+    };
+    match result {
+        Ok(()) => ptr::null_mut(),
         Err(error) => string(error.to_string()),
     }
 }

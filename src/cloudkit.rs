@@ -1,5 +1,6 @@
 //! Native Apple transport for the shared sync engine. Construct it only after
 //! opt-in, in an app signed for the specified iCloud container and environment.
+pub mod automatic;
 pub mod manual;
 
 use crate::sync::{AppendOutcome, Page, Transport};
@@ -30,6 +31,8 @@ type WriteReply = DynBlock<dyn Fn(i32, *mut NSString)>;
 unsafe extern "C" {
     fn todos_cloud_create(identifier: &NSString) -> *mut TDCloudSession;
     fn todos_cloud_open(session: &TDCloudSession, reply: &OpenReply);
+    fn todos_cloud_subscribe(session: &TDCloudSession);
+    fn todos_cloud_take_push() -> bool;
     fn todos_cloud_fetch(session: &TDCloudSession, cursor: i64, reply: &PageReply);
     fn todos_cloud_append(
         session: &TDCloudSession,
@@ -80,6 +83,10 @@ unsafe fn check(error: *mut NSString) -> Result<()> {
 }
 
 impl CloudKitTransport {
+    fn subscribe(&self) {
+        unsafe { todos_cloud_subscribe(&self.session) }
+    }
+
     /// Resolve the signed-in user and ensure the private TodosSyncV1 zone
     /// supports atomic saves. Reconnect after an iCloud account change.
     pub async fn connect(identifier: &str, environment: Environment) -> Result<Self> {

@@ -15,5 +15,14 @@ int todos_pair_status(void);
 
 // 0 for local builds, 1 for CloudKit development, 2 for production.
 int todos_sync_mode(void);
+#ifdef __OBJC__
+@class NSDictionary;
+_Bool todos_cloud_push(NSDictionary * _Nonnull info);
+#endif
+// Background push delivery. 1 for changed, 0 for no work, -1 for failure.
+int todos_sync_notification(const char * _Nonnull folder);
+// Local queue check. Use the same serialization as todos_run.
+int todos_sync_due(const TodosSession * _Nonnull session, int activated);
 // Blocking. Call on a background queue and release any error with todos_free.
 char * _Nullable todos_sync_now(const char * _Nonnull folder);
+char * _Nullable todos_sync_automatic(const char * _Nonnull folder);

@@ -329,6 +329,8 @@ impl Draft {
 struct Todos {
     store: Option<Store>,
     syncing: bool,
+    sync_on_activation: bool,
+    sync_issue: Option<String>,
     list: List,
     other_list: List,
     focus: FocusHandle,
@@ -353,6 +355,8 @@ impl Todos {
         let mut todos = Self {
             store: None,
             syncing: false,
+            sync_on_activation: true,
+            sync_issue: None,
             list: List::default(),
             other_list: List::default(),
             focus,
@@ -370,7 +374,9 @@ impl Todos {
             save_error: None,
         };
         todos.reload(window, cx);
-        cx.observe_window_activation(window, |this, _, cx| {
+        todos.start_automatic_sync(cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.sync_on_activation |= window.is_window_active();
             this.refresh(cx);
             cx.notify();
         })

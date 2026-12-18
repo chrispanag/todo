@@ -1,5 +1,12 @@
 #import "CloudKit.h"
+#import <os/log.h>
+#import <stdatomic.h>
+#if TARGET_OS_OSX
+#import <AppKit/AppKit.h>
+#import <objc/runtime.h>
+#endif
 
+static NSString *const SubscriptionID = @"TodosSyncV1.changes";
 // The private zone contains a single mutable head and immutable ciphertext
 // records. No query indexes or CloudKit change tokens are needed.
 static NSString *const ZoneName = @"TodosSyncV1";
@@ -39,9 +46,24 @@ static BOOL IsConflict(NSError *error) {
     return NO;
 }
 
+// The app uses one container. Keep Apple's requested delay across reconnects.
+static NSTimeInterval RetryUntil;
+
+double todos_cloud_retry_after(void) {
+    @synchronized (TDCloudSession.class) {
+        return MAX(0, RetryUntil - NSProcessInfo.processInfo.systemUptime);
+    }
+}
+
 // Do not forward userInfo, which may contain records and account identifiers.
 static NSString *Failure(NSString *action, NSError *error) {
     if (!error) return action;
+    NSNumber *retry = error.userInfo[CKErrorRetryAfterKey];
+    if (retry.doubleValue > 0) {
+        @synchronized (TDCloudSession.class) {
+            RetryUntil = MAX(RetryUntil, NSProcessInfo.processInfo.systemUptime + retry.doubleValue);
+        }
+    }
     return [NSString stringWithFormat:@"%@ (%@ %ld)", action, error.domain, (long)error.code];
 }
 
@@ -54,6 +76,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 @property(nonatomic, strong) CKRecordZoneID *zone;
 @property(nonatomic, copy) NSString *account;
 @property(atomic) BOOL invalidated;
+@property(atomic) NSTimeInterval checkSubscriptionAfter;
 @end
 
 @implementation TDCloudSession
@@ -70,6 +93,48 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 
 - (void)accountChanged:(NSNotification *)note {
     self.invalidated = YES;
+}
+
+// Subscription failures never block a sync. A competing paired device can
+// create the same subscription between the fetch and save. Check again later.
+- (void)subscribe {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (self.invalidated || now < self.checkSubscriptionAfter || todos_cloud_retry_after() > 0) return;
+    self.checkSubscriptionAfter = now + 300;
+    [self.database fetchSubscriptionWithID:SubscriptionID completionHandler:^(CKSubscription *found, NSError *error) {
+        if (self.invalidated) return;
+        if (error && !IsError(error, CKErrorUnknownItem)) {
+            os_log_error(OS_LOG_DEFAULT, "Todos subscription lookup failed (%ld)", (long)error.code);
+            Failure(@"Subscription lookup", error);
+            return;
+        }
+        if (found) {
+            if ([found isKindOfClass:CKRecordZoneSubscription.class] &&
+                [((CKRecordZoneSubscription *)found).zoneID isEqual:self.zone] &&
+                found.notificationInfo.shouldSendContentAvailable) {
+                self.checkSubscriptionAfter = NSProcessInfo.processInfo.systemUptime + 21600;
+                os_log(OS_LOG_DEFAULT, "Todos silent subscription verified");
+            }
+            return;
+        }
+        [self verify:^(NSString *problem) {
+            if (problem) return;
+            CKRecordZoneSubscription *sub = [[CKRecordZoneSubscription alloc]
+                initWithZoneID:self.zone subscriptionID:SubscriptionID];
+            CKNotificationInfo *info = [CKNotificationInfo new];
+            info.shouldSendContentAvailable = YES;
+            sub.notificationInfo = info;
+            [self.database saveSubscription:sub completionHandler:^(CKSubscription *saved, NSError *failure) {
+                if (failure || !saved) {
+                    os_log_error(OS_LOG_DEFAULT, "Todos subscription save failed (%ld)", (long)failure.code);
+                    Failure(@"Subscription save", failure);
+                    return;
+                }
+                self.checkSubscriptionAfter = NSProcessInfo.processInfo.systemUptime + 21600;
+                os_log(OS_LOG_DEFAULT, "Todos silent subscription saved");
+            }];
+        }];
+    }];
 }
 
 - (CKRecordID *)slot:(int64_t)cursor {
@@ -164,6 +229,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
         for (int64_t i = 0; i < MIN(PageSize, head - cursor); i++)
             [ids addObject:[self slot:cursor + i]];
         CKFetchRecordsOperation *op = [[CKFetchRecordsOperation alloc] initWithRecordIDs:ids];
+        op.qualityOfService = NSQualityOfServiceUserInitiated;
         op.fetchRecordsCompletionBlock = ^(NSDictionary<CKRecordID *, CKRecord *> *records, NSError *error) {
             if (error) return reply(0, nil, Failure(@"Could not fetch encrypted batches", error));
             NSMutableArray<NSData *> *page = [NSMutableArray array];
@@ -202,6 +268,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
         CKModifyRecordsOperation *op = [[CKModifyRecordsOperation alloc]
             initWithRecordsToSave:@[record, batch] recordIDsToDelete:nil];
         op.atomic = YES;
+        op.qualityOfService = NSQualityOfServiceUserInitiated;
         op.savePolicy = CKRecordSaveIfServerRecordUnchanged;
         op.modifyRecordsCompletionBlock = ^(NSArray<CKRecord *> *saved, NSArray * __unused deleted, NSError *error) {
             RemoveStagingFile(staged);
@@ -236,6 +303,64 @@ TDCloudSession *todos_cloud_create(NSString *identifier) {
 void todos_cloud_open(TDCloudSession *session, TDOpenReply reply) {
     @autoreleasepool { [session open:reply]; }
 }
+
+void todos_cloud_subscribe(TDCloudSession *session) {
+    @autoreleasepool { [session subscribe]; }
+}
+
+// Push payloads are wake-ups only. Authentication, ordering and the actual
+// contents always come from the normal encrypted history.
+static atomic_bool PushPending;
+
+bool todos_cloud_push(NSDictionary *info) {
+    CKNotification *note = [CKNotification notificationFromRemoteNotificationDictionary:info];
+    // CloudKit may prune the container or zone from a coalesced notification.
+    // Always require our subscription and reject mismatches when provided.
+    if (![note isKindOfClass:CKRecordZoneNotification.class] ||
+        ![note.subscriptionID isEqual:SubscriptionID] ||
+        (note.containerIdentifier && ![note.containerIdentifier isEqual:
+            [NSBundle.mainBundle objectForInfoDictionaryKey:@"TodosCloudKitContainer"]]))
+        return false;
+    CKRecordZoneNotification *change = (CKRecordZoneNotification *)note;
+    if (change.databaseScope != CKDatabaseScopePrivate ||
+        (change.recordZoneID && ![change.recordZoneID.zoneName isEqual:ZoneName])) return false;
+    os_log(OS_LOG_DEFAULT, "Todos received a private zone notification");
+    atomic_store(&PushPending, true);
+    return true;
+}
+
+bool todos_cloud_take_push(void) {
+    return atomic_exchange(&PushPending, false);
+}
+
+#if TARGET_OS_OSX
+static void Received(id __unused delegate, SEL __unused selector, NSApplication *__unused app, NSDictionary *info) {
+    if (!todos_cloud_push(info)) os_log(OS_LOG_DEFAULT, "Todos ignored an unrelated push");
+}
+
+static void Registered(id __unused delegate, SEL __unused selector, NSApplication *__unused app, NSData *__unused token) {
+    os_log(OS_LOG_DEFAULT, "Todos registered for silent pushes");
+}
+
+static void RegistrationFailed(id __unused delegate, SEL __unused selector, NSApplication *__unused app, NSError *error) {
+    os_log_error(OS_LOG_DEFAULT, "Todos push registration failed (%ld)", (long)error.code);
+}
+
+// GPUI owns the NSApplication delegate. Add only its missing optional
+// callbacks, without replacing the delegate or overriding any handlers.
+void todos_cloud_register_mac(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class cls = [NSApp.delegate class];
+        if (!cls || ![NSStringFromClass(cls) isEqual:@"GPUIApplicationDelegate"]) return;
+        class_addMethod(cls, @selector(application:didReceiveRemoteNotification:), (IMP)Received, "v@:@@");
+        class_addMethod(cls, @selector(application:didRegisterForRemoteNotificationsWithDeviceToken:),
+                        (IMP)Registered, "v@:@@");
+        class_addMethod(cls, @selector(application:didFailToRegisterForRemoteNotificationsWithError:),
+                        (IMP)RegistrationFailed, "v@:@@");
+        [NSApp registerForRemoteNotifications];
+    });
+}
+#endif
 
 void todos_cloud_fetch(TDCloudSession *session, int64_t cursor, TDPageReply reply) {
     @autoreleasepool { [session fetch:cursor reply:reply]; }

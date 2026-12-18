@@ -59,6 +59,10 @@ private final class Session: Sendable {
 
     deinit { handle.withLockUnchecked { todos_close($0) } }
 
+    func syncDue(activated: Bool) -> Bool {
+        handle.withLockUnchecked { todos_sync_due($0, activated ? 1 : 0) != 0 }
+    }
+
     func run<T: Decodable>(_ action: Action, query: String? = nil, hit: UUID? = nil) throws -> T {
         try JSONDecoder().decode(T.self, from: response(action, query: query, hit: hit))
     }
@@ -134,16 +138,22 @@ final class TodoStore {
     }
 
     private(set) var syncing = false
+    private(set) var syncIssue: String?
     var syncAvailable: Bool { TodoCommands.syncMode != 0 && folder == TodoCommands.directory }
 
-    func syncNow() async -> String? {
+    func syncIfDue(activated: Bool) async {
+        guard syncAvailable, !syncing, session?.syncDue(activated: activated) == true else { return }
+        _ = await syncNow(automatic: true)
+    }
+
+    func syncNow(automatic: Bool = false) async -> String? {
         guard syncAvailable, !syncing, session != nil else { return "Sync unavailable." }
         syncing = true
         defer { syncing = false }
         let path = folder.path
         let error: String? = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                if let error = todos_sync_now(path) {
+                if let error = automatic ? todos_sync_automatic(path) : todos_sync_now(path) {
                     defer { todos_free(error) }
                     continuation.resume(returning: String(cString: error))
                 } else {
@@ -152,6 +162,7 @@ final class TodoStore {
             }
         }
         // A pull may have committed even if the subsequent upload failed.
+        syncIssue = error
         perform(.poll)
         return error
     }

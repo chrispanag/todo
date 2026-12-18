@@ -39,6 +39,7 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
+    println!("cargo::rustc-link-lib=framework=AppKit");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let status = Command::new("swift")

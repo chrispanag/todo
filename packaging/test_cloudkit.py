@@ -21,6 +21,7 @@ class SigningTests(unittest.TestCase):
                 cloudkit.APP: "TESTPREFIX.com.example.todos",
                 cloudkit.TEAM: "TESTTEAM01",
                 cloudkit.ENV: ["Development", "Production"],
+                cloudkit.APS: "development",
                 cloudkit.SERVICES: ["CloudKit"],
                 cloudkit.CONTAINERS: ["iCloud.com.example.todos", "iCloud.com.example.other"],
                 "com.apple.security.get-task-allow": True,
@@ -30,11 +31,13 @@ class SigningTests(unittest.TestCase):
     def test_only_requested_claims_are_signed(self):
         for mode in ("Development", "Production"):
             self.config["TODOS_CLOUDKIT"] = mode
+            self.profile["Entitlements"][cloudkit.APS] = mode.lower()
             claims = cloudkit.validate(self.config, self.profile)
             self.assertEqual(claims, {
                 cloudkit.APP: "TESTPREFIX.com.example.todos",
                 cloudkit.TEAM: "TESTTEAM01",
                 cloudkit.ENV: mode,
+                cloudkit.APS: mode.lower(),
                 cloudkit.SERVICES: ["CloudKit"],
                 cloudkit.CONTAINERS: ["iCloud.com.example.todos"],
             })
@@ -45,6 +48,7 @@ class SigningTests(unittest.TestCase):
             (cloudkit.APP, "TESTPREFIX.com.example.other"),
             (cloudkit.SERVICES, ["CloudDocuments"]),
             (cloudkit.ENV, "Production"),
+            (cloudkit.APS, "production"),
             (cloudkit.CONTAINERS, ["iCloud.com.example.other"]),
         ]:
             with self.subTest(key=key):

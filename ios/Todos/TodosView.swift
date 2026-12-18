@@ -246,8 +246,8 @@ struct TodosView: View {
             }
         } message: {
             Text(TodoCommands.syncMode == 1
-                ? "This merges your encrypted test lists in the development container. Use the same iCloud account on both devices."
-                : "This merges Personal and Work, including deletions, with your encrypted iCloud history. Use the same iCloud account on both devices.")
+                ? "This merges your encrypted test lists in the development container and keeps them in sync automatically while Todos is open."
+                : "This merges Personal and Work, including deletions, with your encrypted iCloud history and keeps them in sync while Todos is open.")
         }
         .alert("iCloud Sync", isPresented: Binding(
             get: { syncResult != nil }, set: { if !$0 { syncResult = nil } }
@@ -273,6 +273,17 @@ struct TodosView: View {
         )) {
             Button("OK", role: .cancel) {}
         } message: { Text(store.saveError ?? "") }
+        .task(id: scenePhase == .active && store.settings != nil && store.syncAvailable) {
+            guard scenePhase == .active, store.settings != nil, store.syncAvailable else { return }
+            var activated = true
+            while !Task.isCancelled {
+                if paging.progress == 0 && !paging.settling {
+                    await store.syncIfDue(activated: activated)
+                    activated = false
+                }
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            }
+        }
         .task(id: scenePhase == .active && store.settings != nil) {
             guard scenePhase == .active, let interval = store.settings?.pollSeconds else {
                 // A released swipe still owns the session until it finishes.
@@ -643,6 +654,9 @@ struct TodosView: View {
                     confirmSync = true
                 }
                 .disabled(store.syncing)
+                if let issue = store.syncIssue {
+                    Text("Sync delayed. \(issue)").font(.caption).foregroundStyle(.secondary)
+                }
             }
             Divider()
             option("About Todos", systemImage: "info.circle") { showAbout = true }

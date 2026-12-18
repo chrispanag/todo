@@ -1231,6 +1231,16 @@ impl Render for Todos {
                 );
             } else {
                 root = root.on_action(cx.listener(Todos::sync_now));
+                if let Some(issue) = &self.sync_issue {
+                    root = root.child(
+                        div()
+                            .px(px(22.))
+                            .pb(px(8.))
+                            .text_size(px(13.))
+                            .text_color(c.quiet)
+                            .child(format!("Sync delayed. {issue}")),
+                    );
+                }
             }
         }
         let error = if let Some(message) = self

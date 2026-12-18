@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn todos_cloud_fake_session(cloud: &NSObject) -> *mut TDCloudSession;
     fn todos_cloud_fake_fault(cloud: &NSObject, fault: &NSString);
     fn todos_cloud_fake_upload_removed(cloud: &NSObject) -> bool;
+    fn todos_cloud_fake_subscribed(cloud: &NSObject) -> bool;
 }
 
 pub(crate) struct Fake(Retained<NSObject>);
@@ -32,6 +33,21 @@ impl Fake {
             env,
         ))
     }
+}
+
+#[test]
+fn subscription_is_private_silent_and_reused_across_sessions() -> Result<()> {
+    let fake = Fake::new();
+    fake.fault("subscription-offline");
+    let transport = fake.open()?;
+    transport.subscribe();
+    assert!(!unsafe { todos_cloud_fake_subscribed(&fake.0) });
+    assert_eq!(block_on(transport.fetch(0))?.head, 0);
+    fake.fault("");
+    fake.open()?.subscribe();
+    fake.open()?.subscribe();
+    assert!(unsafe { todos_cloud_fake_subscribed(&fake.0) });
+    Ok(())
 }
 
 #[test]

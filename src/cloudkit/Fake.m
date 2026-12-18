@@ -17,6 +17,8 @@ static NSError *Error(CKErrorCode code) {
 @property(nonatomic, copy) NSString *fault;
 @property(nonatomic, strong) NSMutableArray<NSURL *> *assets;
 @property(nonatomic, strong) NSURL *lastUpload;
+@property(nonatomic, strong) CKRecordZoneSubscription *subscription;
+@property(nonatomic) NSUInteger saves;
 @end
 
 @implementation TDFakeCloud
@@ -25,6 +27,18 @@ static NSError *Error(CKErrorCode code) {
 }
 
 - (CKDatabase *)privateCloudDatabase { return (id)self; }
+
+- (void)fetchSubscriptionWithID:(NSString *)identifier completionHandler:(void (^)(CKSubscription *, NSError *))reply {
+    if ([self.fault isEqual:@"subscription-offline"]) return reply(nil, Error(CKErrorNetworkUnavailable));
+    if (![self.subscription.subscriptionID isEqual:identifier]) return reply(nil, Error(CKErrorUnknownItem));
+    reply(self.subscription, nil);
+}
+
+- (void)saveSubscription:(CKRecordZoneSubscription *)sub completionHandler:(void (^)(CKSubscription *, NSError *))reply {
+    self.saves++;
+    self.subscription = sub;
+    reply(sub, nil);
+}
 
 - (void)fetchUserRecordIDWithCompletionHandler:(void (^)(CKRecordID *, NSError *))reply {
     NSString *user = [self.fault isEqual:@"switch"] ? @"other" : @"account";
@@ -141,4 +155,11 @@ void todos_cloud_fake_fault(TDFakeCloud *cloud, NSString *fault) {
 
 bool todos_cloud_fake_upload_removed(TDFakeCloud *cloud) {
     return cloud.lastUpload && ![NSFileManager.defaultManager fileExistsAtPath:cloud.lastUpload.path];
+}
+
+bool todos_cloud_fake_subscribed(TDFakeCloud *cloud) {
+    CKNotificationInfo *info = cloud.subscription.notificationInfo;
+    return cloud.saves == 1 && [cloud.subscription.zoneID isEqual:cloud.zoneID] &&
+        [cloud.subscription.subscriptionID isEqual:@"TodosSyncV1.changes"] &&
+        info.shouldSendContentAvailable && !info.alertBody && !info.soundName && !info.shouldBadge;
 }

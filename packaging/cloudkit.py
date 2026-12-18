@@ -17,6 +17,7 @@ CONTAINERS = "com.apple.developer.icloud-container-identifiers"
 SERVICES = "com.apple.developer.icloud-services"
 TEAM = "com.apple.developer.team-identifier"
 APP = "com.apple.application-identifier"
+APS = "com.apple.developer.aps-environment"
 
 
 def settings():
@@ -56,10 +57,15 @@ def validate(config, profile):
     if (mode not in environments or container not in ent.get(CONTAINERS, [])
             or not ("CloudKit" in services or "*" in services)):
         raise ValueError("The Mac profile does not authorize this CloudKit container and environment")
+    if ent.get(APS) != mode.lower():
+        raise ValueError("Regenerate the Mac profile with Push Notifications for this environment")
     template = (ROOT / "CloudKit.entitlements").read_text()
     for key in ["TODOS_CONTAINER", "TODOS_CLOUDKIT"]:
         template = template.replace(f"$({key})", config[key])
     claims = plistlib.loads(template.encode())
+    # macOS uses the prefixed spelling of the iOS push entitlement.
+    del claims["aps-environment"]
+    claims[APS] = ent[APS]
     claims.update({APP: ent[APP], TEAM: team})
     return claims
 

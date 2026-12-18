@@ -30,6 +30,21 @@ pub struct PendingChange {
 }
 
 impl Store {
+    // None means there is no opted-in history. Check the durable queue
+    // without materializing any titles, drafts or the baseline snapshot.
+    pub(crate) fn sync_pending(&self) -> Result<Option<bool>> {
+        if !super::sync::enrolled(&self.db)? {
+            return Ok(None);
+        }
+        Ok(Some(self.db.query_row(
+            "SELECT outline_pending OR EXISTS(SELECT 1 FROM pending_changes)
+             OR EXISTS(SELECT 1 FROM sync_checkpoint WHERE batch IS NOT NULL)
+             FROM change_tracking WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?))
+    }
+
     /// Read content, deletion markers and the optional outline at the same
     /// point in time. No transaction stays open while a caller sends them.
     /// Reading does not consume any changes or advance the UI polling cursor.
