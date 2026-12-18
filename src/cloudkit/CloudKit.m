@@ -91,23 +91,37 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
     }];
 }
 
+- (void)openZone:(TDOpenReply)reply {
+    void (^ready)(CKRecordZone *, NSError *) = ^(CKRecordZone *zone, NSError *failure) {
+        if (failure || ![zone.zoneID isEqual:self.zone])
+            return reply(nil, Failure(@"Could not open private sync zone", failure));
+        if (!(zone.capabilities & CKRecordZoneCapabilityAtomic))
+            return reply(nil, @"The sync zone does not support atomic writes");
+        [self verify:^(NSString *problem) { reply(self.account, problem); }];
+    };
+    [self.database fetchRecordZoneWithID:self.zone completionHandler:^(CKRecordZone *zone, NSError *failure) {
+        if (!IsError(failure, CKErrorZoneNotFound)) return ready(zone, failure);
+        if (self.invalidated) return reply(nil, @"iCloud account changed");
+        CKRecordZone *newZone = [[CKRecordZone alloc] initWithZoneID:self.zone];
+        [self.database saveRecordZone:newZone completionHandler:ready];
+    }];
+}
+
 - (void)open:(TDOpenReply)reply {
     [self.container fetchUserRecordIDWithCompletionHandler:^(CKRecordID *user, NSError *error) {
-        if (error || !user.recordName.length || self.invalidated)
+        if (error || !user.recordName.length)
             return reply(nil, Failure(@"Could not identify iCloud account", error));
         self.account = user.recordName;
-        void (^ready)(CKRecordZone *, NSError *) = ^(CKRecordZone *zone, NSError *failure) {
-            if (failure || ![zone.zoneID isEqual:self.zone])
-                return reply(nil, Failure(@"Could not open private sync zone", failure));
-            if (!(zone.capabilities & CKRecordZoneCapabilityAtomic))
-                return reply(nil, @"The sync zone does not support atomic writes");
-            [self verify:^(NSString *problem) { reply(self.account, problem); }];
-        };
-        [self.database fetchRecordZoneWithID:self.zone completionHandler:^(CKRecordZone *zone, NSError *failure) {
-            if (!IsError(failure, CKErrorZoneNotFound)) return ready(zone, failure);
-            if (self.invalidated) return reply(nil, @"iCloud account changed");
-            CKRecordZone *newZone = [[CKRecordZone alloc] initWithZoneID:self.zone];
-            [self.database saveRecordZone:newZone completionHandler:ready];
+        if (!self.invalidated) return [self openZone:reply];
+
+        // First-time permission can trigger CKAccountChangedNotification during
+        // the initial lookup. Before touching the zone, require a second lookup
+        // of the same identity with no further notifications. Never reset an
+        // established session or retry a write across an account change.
+        self.invalidated = NO;
+        [self verify:^(NSString *problem) {
+            if (problem) return reply(nil, problem);
+            [self openZone:reply];
         }];
     }];
 }

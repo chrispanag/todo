@@ -4,6 +4,29 @@ import XCTest
 final class TodosUITests: XCTestCase {
     private var phone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
 
+    // Explicitly opt in on a paired development install. The normal UI tests
+    // always use isolated temporary stores with sync disabled.
+    func testPairedDevelopmentSync() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TODOS_LIVE_SYNC"] == "1")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let menu = app.buttons["More options"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        menu.tap()
+        app.buttons["Sync Now…"].tap()
+        let confirm = app.alerts["Sync both lists with iCloud?"]
+        let development = confirm.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "development container")
+        ).firstMatch
+        XCTAssertTrue(development.waitForExistence(timeout: 5))
+        confirm.buttons["Sync Now"].tap()
+        let result = app.alerts["iCloud Sync"]
+        XCTAssertTrue(result.waitForExistence(timeout: 60))
+        XCTAssertTrue(result.staticTexts["Sync complete."].exists)
+        result.buttons["OK"].tap()
+    }
+
     private func undo(_ app: XCUIApplication) {
         if phone && !app.buttons["Undo"].exists { app.buttons["More options"].tap() }
         app.buttons["Undo"].tap()

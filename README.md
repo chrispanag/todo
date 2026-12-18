@@ -217,6 +217,15 @@ Use the same iCloud account and environment on both devices. Development builds 
 
 Each confirmation runs one pass for both lists. An interruption leaves pending work for the next manual sync. There is no background polling of iCloud. To return to local builds set `TODOS_CLOUDKIT = Off` and rebuild. This leaves the separate development database in place.
 
+After pairing, you can run one live sync on an unlocked iPhone through Xcode. This test merges both development lists with the private CloudKit database, including pending deletions. It skips by default and checks for the development confirmation before proceeding. Replace the device and team IDs with your own.
+
+```sh
+TEST_RUNNER_TODOS_LIVE_SYNC=1 xcodebuild test \
+  -project ios/Todos.xcodeproj -scheme Todos -configuration Debug \
+  -destination 'platform=iOS,id=YOUR_DEVICE_ID' DEVELOPMENT_TEAM=YOURTEAMID \
+  -parallel-testing-enabled NO -only-testing:TodosUITests/TodosUITests/testPairedDevelopmentSync
+```
+
 ### Production
 
 Keep production disabled until the development exchange works. Deploy both record types and all fields, including the asset field, in CloudKit Console. Use `TODOS_CLOUDKIT = Production` and matching production signing on both platforms. This setting is independent of Debug and Release. Production uses the ordinary data directory and pairing service in each app. A new iOS bundle ID has its own app container. There is no automatic migration from the Personal Team app. Keep the existing app and its data until you have a backup.

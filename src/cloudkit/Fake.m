@@ -6,7 +6,12 @@ static NSError *Error(CKErrorCode code) {
     return [NSError errorWithDomain:CKErrorDomain code:code userInfo:nil];
 }
 
+@interface TDCloudSession (FakeNotifications)
+- (void)accountChanged:(NSNotification *)note;
+@end
+
 @interface TDFakeCloud : NSObject
+@property(nonatomic, weak) TDCloudSession *openingSession;
 @property(nonatomic, strong) NSMutableDictionary<CKRecordID *, CKRecord *> *records;
 @property(nonatomic, strong) CKRecordZoneID *zoneID;
 @property(nonatomic, copy) NSString *fault;
@@ -23,6 +28,12 @@ static NSError *Error(CKErrorCode code) {
 
 - (void)fetchUserRecordIDWithCompletionHandler:(void (^)(CKRecordID *, NSError *))reply {
     NSString *user = [self.fault isEqual:@"switch"] ? @"other" : @"account";
+    if ([self.fault hasPrefix:@"initial-notification"]) {
+        // Target this session only. Posting globally would invalidate other tests.
+        [self.openingSession accountChanged:[NSNotification notificationWithName:CKAccountChangedNotification object:nil]];
+        if ([self.fault isEqual:@"initial-notification-switch"]) self.fault = @"switch";
+        else if ([self.fault isEqual:@"initial-notification"]) self.fault = @"";
+    }
     reply([[CKRecordID alloc] initWithRecordName:user], nil);
 }
 
@@ -119,7 +130,9 @@ TDFakeCloud *todos_cloud_fake_new(void) NS_RETURNS_RETAINED {
 }
 
 TDCloudSession *todos_cloud_fake_session(TDFakeCloud *cloud) NS_RETURNS_RETAINED {
-    return [[TDCloudSession alloc] initWithContainer:(id)cloud];
+    TDCloudSession *session = [[TDCloudSession alloc] initWithContainer:(id)cloud];
+    cloud.openingSession = session;
+    return session;
 }
 
 void todos_cloud_fake_fault(TDFakeCloud *cloud, NSString *fault) {

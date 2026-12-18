@@ -128,6 +128,22 @@ fn missing_history_and_non_atomic_zones_fail_closed() -> Result<()> {
 }
 
 #[test]
+fn first_access_notification_requires_a_stable_account_before_opening() -> Result<()> {
+    let fake = Fake::new();
+    fake.fault("initial-notification");
+    let transport = fake.open()?;
+    assert_eq!(block_on(transport.fetch(0))?.head, 0);
+    for fault in [
+        "initial-notification-switch",
+        "initial-notification-repeated",
+    ] {
+        fake.fault(fault);
+        assert!(fake.open().is_err(), "{fault}");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_account_change_during_a_read_permanently_invalidates_the_session() -> Result<()> {
     let fake = Fake::new();
     let mut transport = fake.open()?;
