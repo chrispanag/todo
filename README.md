@@ -187,22 +187,19 @@ Both apps use [packaging/Version.xcconfig](packaging/Version.xcconfig) for relea
 
 ### Development setup
 
-1. After enrolling in the Apple Developer Program, register two explicit app IDs and associate both with the **same** [CloudKit container](https://developer.apple.com/documentation/xcode/configuring-icloud-services). The suggested identifiers below are placeholders. Verify their availability before registering anything.
-2. Save your actual values in `packaging/CloudKit.local.xcconfig`, which Git ignores. The Mac packager and Xcode both read this file. Use plain assignments without quotes or variable substitutions.
+1. Use one explicit App ID for iOS and macOS and associate it with the [CloudKit container](https://developer.apple.com/documentation/xcode/configuring-icloud-services). A shared bundle ID supports a [single App Store Connect record](https://developer.apple.com/help/app-store-connect/create-an-app-record/add-a-new-app) while the public name can change separately. Each platform still needs its own provisioning profile.
+2. Save the following settings in `packaging/CloudKit.local.xcconfig`, which Git ignores. The Mac packager and Xcode both read this file. The shared defaults are `com.chrispanag.todos` and `iCloud.com.chrispanag.todos`. If you use another team, also override `TODOS_BUNDLE_ID` and `TODOS_CONTAINER` with that team's registered identifiers.
 
 ```xcconfig
 TODOS_CLOUDKIT = Development
 TODOS_CLOUDKIT_TEAM = YOURTEAMID
-TODOS_IOS_ID = com.chrispanag.todos
-TODOS_MAC_ID = com.chrispanag.todos.mac
-TODOS_CONTAINER = iCloud.com.chrispanag.todos
 ```
 
 3. In Xcode, sign in with the enrolled team and build the **Todos** scheme for the iPhone. Check the resolved team and bundle ID under **Signing & Capabilities**. Use a development profile with CloudKit access for the selected container.
-4. Install the matching Mac development certificate and private key. Download the Mac development provisioning profile and run the following from the repository root.
+4. Register your Mac with the team and install the matching Apple Development certificate and private key. Download the macOS App Development profile for this App ID and Mac. From the repository root, run the following with the path to your downloaded profile.
 
 ```sh
-export TODOS_MAC_PROFILE="$HOME/Downloads/Todos.provisionprofile"
+export TODOS_MAC_PROFILE="$HOME/Downloads/Todos_Mac_Development.provisionprofile"
 ./packaging/bundle.sh
 open target/release/Development/Todos.app
 ```

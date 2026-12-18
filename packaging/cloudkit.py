@@ -38,7 +38,7 @@ def settings():
 
 
 def validate(config, profile):
-    team, identifier = config["TODOS_CLOUDKIT_TEAM"], config["TODOS_MAC_ID"]
+    team, identifier = config["TODOS_CLOUDKIT_TEAM"], config["TODOS_BUNDLE_ID"]
     container, mode = config["TODOS_CONTAINER"], config["TODOS_CLOUDKIT"]
     ent = profile["Entitlements"]
     if mode not in ("Development", "Production") or not team or not re.fullmatch(r"iCloud\.[a-zA-Z0-9.-]+", container):
@@ -95,7 +95,7 @@ def main():
     contents = app / "Contents"
     info = contents / "Info.plist"
     metadata = plistlib.loads(info.read_bytes())
-    metadata.update(CFBundleIdentifier=config["TODOS_MAC_ID"],
+    metadata.update(CFBundleIdentifier=config["TODOS_BUNDLE_ID"],
                     TodosCloudKitEnvironment=mode, TodosCloudKitContainer=config["TODOS_CONTAINER"])
     info.write_bytes(plistlib.dumps(metadata))
     shutil.copyfile(profile, contents / "embedded.provisionprofile")

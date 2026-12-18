@@ -11,14 +11,14 @@ class SigningTests(unittest.TestCase):
         self.config = {
             "TODOS_CLOUDKIT": "Development",
             "TODOS_CLOUDKIT_TEAM": "TESTTEAM01",
-            "TODOS_MAC_ID": "com.example.todos.mac",
+            "TODOS_BUNDLE_ID": "com.example.todos",
             "TODOS_CONTAINER": "iCloud.com.example.todos",
         }
         self.profile = {
             "ApplicationIdentifierPrefix": ["TESTPREFIX"],
             "ExpirationDate": datetime.datetime(2099, 1, 1),
             "Entitlements": {
-                cloudkit.APP: "TESTPREFIX.com.example.todos.mac",
+                cloudkit.APP: "TESTPREFIX.com.example.todos",
                 cloudkit.TEAM: "TESTTEAM01",
                 cloudkit.ENV: ["Development", "Production"],
                 cloudkit.SERVICES: ["CloudKit"],
@@ -32,7 +32,7 @@ class SigningTests(unittest.TestCase):
             self.config["TODOS_CLOUDKIT"] = mode
             claims = cloudkit.validate(self.config, self.profile)
             self.assertEqual(claims, {
-                cloudkit.APP: "TESTPREFIX.com.example.todos.mac",
+                cloudkit.APP: "TESTPREFIX.com.example.todos",
                 cloudkit.TEAM: "TESTTEAM01",
                 cloudkit.ENV: mode,
                 cloudkit.SERVICES: ["CloudKit"],
