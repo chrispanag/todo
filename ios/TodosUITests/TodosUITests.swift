@@ -416,6 +416,10 @@ final class TodosUITests: XCTestCase {
         field.tap()
         field.typeText("Book hotel\n")
         field.typeText("Collect keys")
+        app.buttons["Complete subtask"].tap()
+        XCTAssertTrue(app.buttons["Reopen subtask"].waitForExistence(timeout: 3))
+        app.buttons["Reopen subtask"].tap()
+        XCTAssertTrue(app.buttons["Complete subtask"].waitForExistence(timeout: 3))
         XCTAssertLessThan(app.textFields["Subtask title"].frame.maxY, deadline.frame.minY)
         capture("Subtasks in Details", app)
         app.buttons["Save"].tap()
@@ -428,12 +432,20 @@ final class TodosUITests: XCTestCase {
             XCTAssertTrue(app.buttons["Complete Collect keys"].waitForExistence(timeout: 3))
             XCTAssertFalse(app.buttons["Reopen Book hotel"].exists)
             app.buttons["Show all steps for Trip"].tap()
-        } else {
-            child.tap()
+            app.buttons["Reopen Book hotel"].tap()
+            XCTAssertTrue(child.waitForExistence(timeout: 3))
         }
+        XCTAssertLessThan(child.frame.minY, app.buttons["Complete Collect keys"].frame.minY)
+        child.tap()
         XCTAssertTrue(app.buttons["Complete Collect keys"].exists)
         XCTAssertTrue(app.buttons["Reopen Book hotel"].waitForExistence(timeout: 3))
+        XCTAssertGreaterThan(app.buttons["Reopen Book hotel"].frame.minY, app.buttons["Complete Collect keys"].frame.minY)
         XCTAssertGreaterThan(app.buttons["Reopen Book hotel"].frame.minX, app.buttons["Complete Trip"].frame.minX)
+        undo(app)
+        XCTAssertTrue(child.waitForExistence(timeout: 3))
+        XCTAssertLessThan(child.frame.minY, app.buttons["Complete Collect keys"].frame.minY)
+        child.tap()
+        XCTAssertTrue(app.buttons["Reopen Book hotel"].waitForExistence(timeout: 3))
         let target = app.buttons["Collect keys"]
         source.press(forDuration: 0.8, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.5)
         if phone {

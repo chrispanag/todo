@@ -179,8 +179,11 @@ struct StoreTests {
         precondition(restoredEdit.subtasks[0].value.done && restoredEdit.newSubtask == "Call hotel")
         precondition(!resume.snapshot.items[1].done && !resume.snapshot.canUndo)
         precondition(resume.perform(.save(draft: restoredEdit)) && resume.drafts().isEmpty)
-        precondition(resume.snapshot.items[1].done && resume.snapshot.items.last?.title == "Call hotel")
+        precondition(resume.snapshot.items.map(\.title) == ["Trip", "Tickets", "Call hotel", "Pack"])
+        precondition(resume.snapshot.items.last?.done == true)
+        precondition(resume.snapshot.undoReopens == [resume.snapshot.items.last!.id])
         precondition(resume.perform(.undo))
+        precondition(resume.snapshot.items.map(\.title) == ["Trip", "Pack", "Tickets"])
 
         let blocked = TodoStore(folder: folder.appending(path: "todos.sqlite3"))
         precondition(blocked.loadError != nil)
@@ -223,11 +226,21 @@ struct StoreTests {
         func visible() -> [String] { outline.project(store.snapshot.items).rows.map(\.title) }
         precondition(visible() == ["Trip", "Pack"])
         precondition(store.perform(.toggle(id: pack.id)))
-        precondition(visible() == ["Trip", "Travel"])
+        precondition(store.snapshot.undoReopens == [pack.id])
+        outline.finishing[pack.id] = store.snapshot.items.first { $0.id == pack.id }!.revision
+        let checking = outline.project(store.snapshot.items)
+        precondition(checking.rows.map(\.title) == ["Trip", "Pack"] && checking.rows[1].done)
         outline.toggle(group.id)
         precondition(visible() == ["Trip", "Pack", "Travel", "Check in"])
         outline.toggle(group.id)
+        outline.finishing[pack.id] = nil
+        precondition(visible() == ["Trip", "Travel"])
+        outline.toggle(group.id)
+        precondition(visible() == ["Trip", "Travel", "Check in", "Pack"])
+        precondition(!Draft(original: store.snapshot.items[0]).conflicts(with: store.snapshot.items))
+        outline.toggle(group.id)
         precondition(store.perform(.undo) && visible() == ["Trip", "Pack"])
+        precondition(store.snapshot.undoReopens.isEmpty)
 
         var due = Draft(title: "Board")
         due.deadline = "today"
@@ -243,8 +256,19 @@ struct StoreTests {
         precondition(projection.dueCount == 2 && projection.hasOverdue)
         precondition(visible() == ["Trip", "Travel", "Board", "Check in"])
         precondition(store.perform(.toggle(id: group.id)) && visible().isEmpty)
+        precondition(store.snapshot.undoReopens.isEmpty)
         precondition(store.perform(.undo) && store.perform(.toggle(id: board.id)))
+        outline.finishing[board.id] = store.snapshot.items.first { $0.id == board.id }!.revision
+        precondition(visible() == ["Trip", "Travel", "Board", "Check in"])
+        precondition(outline.project(store.snapshot.items).dueCount == 1)
+        outline.finishing[board.id] = nil
         precondition(visible() == ["Trip", "Check in"])
+        precondition(store.perform(.toggle(id: travel.id)))
+        outline.finishing[travel.id] = store.snapshot.items.first { $0.id == travel.id }!.revision
+        precondition(outline.checkingOrder(store.snapshot.items).map(\.title) == ["Trip", "Pack", "Travel", "Board", "Check in"])
+        outline.finishing[travel.id] = nil
+        precondition(store.snapshot.items.map(\.title) == ["Trip", "Pack", "Check in", "Travel", "Board"])
+        precondition(store.perform(.undo))
         outline.reveal(board.id, in: store.snapshot.items)
         precondition(!outline.dueOnly && outline.expanded(group.id) && outline.expanded(travel.id))
         precondition(visible() == ["Trip", "Pack", "Travel", "Board", "Check in"])

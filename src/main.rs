@@ -209,11 +209,17 @@ fn setup_shortcuts(cx: &mut App) {
 
 struct ChildInput {
     id: Option<uuid::Uuid>,
+    // Draft rows can be unsaved and can change index during an animation.
+    motion_id: uuid::Uuid,
     title: Entity<InputState>,
     done: bool,
 }
 
 impl ChildInput {
+    fn at_bottom(&self, motion: &view::Motion) -> bool {
+        self.done ^ motion.subtask_pending(self.motion_id)
+    }
+
     fn new(item: &Subtask, window: &mut Window, cx: &mut Context<Todos>) -> Self {
         let title = cx.new(|cx| {
             InputState::new(window, cx)
@@ -224,6 +230,7 @@ impl ChildInput {
             .detach();
         Self {
             id: item.id,
+            motion_id: uuid::Uuid::new_v4(),
             title,
             done: item.done,
         }
@@ -286,16 +293,22 @@ impl Draft {
         });
     }
 
-    fn cycle(&self, reverse: bool, window: &mut Window, cx: &mut App) {
+    fn child_rows(&self, motion: &view::Motion) -> Vec<(usize, &ChildInput)> {
+        let mut rows: Vec<_> = self.children.iter().enumerate().collect();
+        rows.sort_by_key(|(_, child)| child.at_bottom(motion));
+        rows
+    }
+
+    fn cycle(&self, reverse: bool, motion: &view::Motion, window: &mut Window, cx: &mut App) {
         let mut fields = vec![
             self.title.read(cx).focus_handle(cx),
             self.notes.read(cx).focus_handle(cx),
         ];
         let first_child = fields.len();
         fields.extend(
-            self.children
-                .iter()
-                .map(|child| child.title.read(cx).focus_handle(cx)),
+            self.child_rows(motion)
+                .into_iter()
+                .map(|(_, child)| child.title.read(cx).focus_handle(cx)),
         );
         fields.push(self.new_child.read(cx).focus_handle(cx));
         fields.push(self.deadline.read(cx).focus_handle(cx));
@@ -672,8 +685,13 @@ impl Todos {
                 title,
                 done: false,
             };
+            let row = draft
+                .children
+                .iter()
+                .filter(|child| !child.at_bottom(&self.motion))
+                .count();
             draft.children.push(ChildInput::new(&item, window, cx));
-            draft.child_scroll.scroll_to_item(draft.children.len() - 1);
+            draft.child_scroll.scroll_to_item(row);
             draft
                 .new_child
                 .update(cx, |field, cx| field.set_value("", window, cx));
@@ -708,7 +726,7 @@ impl Todos {
             draft.focus_deadline(window, cx);
             return;
         }
-        for (i, child) in draft.children.iter().enumerate() {
+        for (i, (_, child)) in draft.child_rows(&self.motion).into_iter().enumerate() {
             if child.title.read(cx).value().trim().is_empty() {
                 child.title.read(cx).focus_handle(cx).focus(window, cx);
                 draft.child_scroll.scroll_to_item(i);
@@ -751,10 +769,15 @@ impl Todos {
 
     fn undo(&mut self, cx: &mut Context<Self>) {
         let Some(store) = &mut self.store else { return };
+        let reopened = self.list.subtasks_reopened_by_undo();
         match store.undo(&mut self.list) {
             Ok(()) => {
                 self.transferred = None;
-                self.motion.settle();
+                self.motion.undone(
+                    &reopened,
+                    cx.background_executor().now(),
+                    cx.reduce_motion(),
+                );
                 self.save_error = None;
                 self.reveal(cx);
             }

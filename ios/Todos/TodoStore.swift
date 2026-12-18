@@ -103,6 +103,7 @@ struct Snapshot: Decodable {
     var view: TodoView = .personal
     var items: [Todo] = []
     var canUndo = false
+    var undoReopens: [UUID] = []
     var selected: UUID?
     var completedExpanded = false
     var reveal: UUID?
@@ -343,7 +344,7 @@ final class TodoStore {
     @discardableResult
     func drop(_ id: UUID, relativeTo target: Todo, below: Bool) -> Bool {
         let siblings = snapshot.items.filter {
-            $0.parent == target.parent && $0.completedSection == target.completedSection
+            $0.parent == target.parent && $0.done == target.done && $0.completedSection == target.completedSection
         }
         guard let from = siblings.firstIndex(where: { $0.id == id }),
               let to = siblings.firstIndex(where: { $0.id == target.id }) else { return false }
@@ -360,7 +361,7 @@ final class TodoStore {
         let step = from < to ? -1 : 1
         let item = section[from]
         guard let slot = stride(from: to, to: from, by: step).first(where: {
-            section[$0].parent == item.parent
+            section[$0].parent == item.parent && section[$0].done == item.done
         }) else { return false }
         return perform(.move(id: item.id, to: section[slot].id))
     }

@@ -28,6 +28,7 @@ struct TodoEditor: View {
     let onFinish: (Bool) -> Void
     let onSwitch: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focus: Field?
     @State private var preview: Deadline?
     @State private var deadlineError: String?
@@ -186,13 +187,16 @@ struct TodoEditor: View {
     }
 
     @ViewBuilder private var subtaskRows: some View {
-        ForEach($draft.subtasks) { $child in
+        let rows = $draft.subtasks.sorted { !$0.wrappedValue.value.done && $1.wrappedValue.value.done }
+        ForEach(rows, id: \.wrappedValue.id) { $child in
             HStack {
                 Button {
-                    child.value.done.toggle()
+                    let slide = child.value.done ? CompletionIcon.slide : CompletionIcon.slide.delay(CompletionIcon.duration)
+                    withAnimation(reduceMotion ? nil : slide) {
+                        child.value.done.toggle()
+                    }
                 } label: {
-                    Image(systemName: child.value.done ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(child.value.done ? Color.iris : Color.secondary)
+                    CompletionIcon(done: child.value.done, subtask: true)
                 }
                 .accessibilityLabel(child.value.done ? "Reopen subtask" : "Complete subtask")
                 TextField("Subtask title", text: $child.value.title)

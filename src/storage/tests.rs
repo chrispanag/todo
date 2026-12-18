@@ -782,7 +782,7 @@ fn editor_saves_children_atomically_and_undo_restores_the_whole_draft() -> Resul
     assert_eq!(list.open_count(), 2);
     assert_eq!(list.completed_count(), 0);
     assert_eq!(list.outline()[0].children_done, 1);
-    assert_eq!(list.order(), [0, 2, 3, 1]);
+    assert_eq!(list.order(), [0, 3, 2, 1]);
     assert_eq!(list.items[1].todo.parent, None);
     assert_eq!(list.items[2].todo.title, "Train");
     assert_eq!(list.history.len(), 2);

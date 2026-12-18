@@ -264,7 +264,9 @@ impl Todos {
             rows = self.drop_area(rows, cx);
         }
         for i in self.motion.open_rows(&self.list) {
-            rows = rows.child(self.task_row(i, &layout, true, c, cx));
+            let id = self.list.items[i.index].key.id;
+            let task = self.task_row(i, &layout, true, c, cx);
+            rows = rows.child(self.motion.slide(id, task, c.selected));
         }
         if let Some(draft) = quick {
             let mut field = self.quick_add(draft, entering, c, cx);
@@ -324,8 +326,8 @@ impl Todos {
         }
         if self.list.completed_expanded {
             for entry in self
-                .list
-                .outline()
+                .motion
+                .outline(&self.list)
                 .into_iter()
                 .filter(|row| row.completed_section)
             {
@@ -342,7 +344,11 @@ impl Todos {
                         .opacity(t)
                         .child(task);
                 }
-                rows = rows.child(self.motion.completed(task));
+                rows = rows.child(self.motion.slide(
+                    self.list.items[i].key.id,
+                    self.motion.completed(task),
+                    c.selected,
+                ));
             }
         }
         let content = column().flex_1().min_h_0().when(!entering, |s| {
@@ -623,6 +629,9 @@ impl Todos {
             |check| check.selected,
         );
         let done = item.done && finishing.is_none();
+        let mark = finishing
+            .map(|check| check.mark)
+            .or_else(|| self.motion.subtask(id));
         let busy = layout.busy;
         // Even a lone todo can be dragged to the other view.
         let can_move = self.draft.is_none();
@@ -634,9 +643,11 @@ impl Todos {
             .min_w_0()
             .when(!active, |s| s.truncate())
             .when(active, |s| s.line_clamp(2).text_ellipsis())
-            .when(done, |s| s.line_through().text_color(c.quiet));
-        let title = if let Some(check) = finishing {
-            check.title(title, &item.title, c)
+            .when(done && mark.is_none(), |s| {
+                s.line_through().text_color(c.quiet)
+            });
+        let title = if let Some(mark) = mark {
+            mark.title(title, &item.title, c)
         } else {
             title.child(item.title.clone())
         };
@@ -705,7 +716,8 @@ impl Todos {
                         .flex_none()
                         .w(px(42.))
                         .h(px(44.))
-                        .child(check.circle(c)),
+                        .justify_center()
+                        .child(check.mark.circle(18., c)),
                 )
                 .child(details);
             return check.row(body, c);
@@ -733,7 +745,10 @@ impl Todos {
             .h(px(44.))
             .flex_none()
             .justify_center()
-            .child(circle)
+            .map(|s| match mark {
+                Some(mark) => s.child(mark.circle(18., c)),
+                None => s.child(circle),
+            })
             .when_some(added, |s, t| s.child(motion::ripple(t, c)))
             .when(!busy, |s| {
                 s.cursor_pointer()
@@ -1001,11 +1016,17 @@ impl Todos {
             }))
             .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
                 cx.stop_propagation();
-                this.draft.as_ref().unwrap().cycle(false, window, cx);
+                this.draft
+                    .as_ref()
+                    .unwrap()
+                    .cycle(false, &this.motion, window, cx);
             }))
             .capture_action(cx.listener(|this, _: &input::OutdentInline, window, cx| {
                 cx.stop_propagation();
-                this.draft.as_ref().unwrap().cycle(true, window, cx);
+                this.draft
+                    .as_ref()
+                    .unwrap()
+                    .cycle(true, &this.motion, window, cx);
             }))
             .child(
                 column()
@@ -1158,7 +1179,7 @@ impl Render for Todos {
         } else {
             None
         };
-        self.motion.frame(selection, window, cx);
+        self.motion_frame(selection, window, cx);
         let c = Colors::new(cx);
         let mut root = column()
             .size_full()

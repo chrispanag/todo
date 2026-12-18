@@ -26,6 +26,7 @@ pub struct OutlineRow {
     pub index: usize,
     pub depth: usize,
     pub completed_section: bool,
+    /// Saved slot order for draft comparisons, independent of display order.
     pub children: Vec<usize>,
     pub children_done: usize,
 }
@@ -39,9 +40,14 @@ impl List {
             .collect()
     }
 
-    /// Keep siblings in slot order, even when a child predates its parent.
-    /// Only top-level todos determine which section a whole branch belongs to.
+    /// Show completed branches last within each parent, preserving slot order
+    /// in each group so reopening restores the original position.
     pub fn outline(&self) -> Vec<OutlineRow> {
+        self.outline_with_pending(|_| false)
+    }
+
+    /// Keep a toggled subtask in its previous group until the slide starts.
+    pub fn outline_with_pending(&self, pending: impl Fn(Uuid) -> bool) -> Vec<OutlineRow> {
         let mut children = HashMap::<_, Vec<usize>>::new();
         let mut stack = Vec::new();
         for (i, item) in self.items.iter().enumerate() {
@@ -57,11 +63,15 @@ impl List {
             let kids = children
                 .remove(&self.items[index].key.id)
                 .unwrap_or_default();
-            stack.extend(
-                kids.iter()
-                    .rev()
-                    .map(|&i| (i, depth + 1, completed_section)),
-            );
+            // The stack is LIFO. Push completed children first, then open ones.
+            for done in [true, false] {
+                for &i in kids.iter().rev() {
+                    let item = &self.items[i];
+                    if (item.todo.done ^ pending(item.key.id)) == done {
+                        stack.push((i, depth + 1, completed_section));
+                    }
+                }
+            }
             rows.push(OutlineRow {
                 index,
                 depth,
@@ -149,6 +159,6 @@ impl List {
 
 impl Todo {
     pub fn sibling_of(&self, other: &Self) -> bool {
-        self.parent == other.parent && (self.parent.is_some() || self.done == other.done)
+        self.parent == other.parent && self.done == other.done
     }
 }

@@ -425,6 +425,33 @@ impl List {
         }
     }
 
+    /// Identify completions before undo consumes the history entry. A single
+    /// editor save can reopen several children without selecting any of them.
+    pub fn subtasks_reopened_by_undo(&self) -> Vec<Uuid> {
+        let Some(Undo::Write { keys, before, .. }) = self.history.last() else {
+            return Vec::new();
+        };
+        keys.iter()
+            .zip(before)
+            .filter_map(|(key, previous)| {
+                let previous = previous.as_ref()?;
+                let parent = previous.parent?;
+                if previous.done {
+                    return None;
+                }
+                let i = self
+                    .items
+                    .binary_search_by_key(&key.position, |r| r.key.position)
+                    .ok()?;
+                let current = &self.items[i];
+                (current.key.id == key.id
+                    && current.todo.done
+                    && current.todo.parent == Some(parent))
+                .then_some(key.id)
+            })
+            .collect()
+    }
+
     pub fn apply_undo(&mut self, keys: Vec<Key>) {
         let (before, previous_selection) = match self.history.pop() {
             Some(Undo::Write {
@@ -854,6 +881,58 @@ mod tests {
         list.step(1);
         assert_eq!(list.step_path(-1).unwrap(), [keys[3], keys[1]]);
         assert!(list.step_path(1).is_none());
+    }
+
+    #[test]
+    fn checked_branches_follow_open_siblings_and_reopen_in_slot_order() {
+        let mut list = sample(vec![
+            todo("trip"),
+            todo("pack"),
+            todo("hotel"),
+            todo("keys"),
+            todo("socks"),
+            todo("train"),
+            todo("coffee"),
+        ]);
+        let parent = list.items[0].key.id;
+        for i in [1, 2, 3, 5] {
+            list.items[i].todo.parent = Some(parent);
+        }
+        list.items[4].todo.parent = Some(list.items[1].key.id);
+        toggle(&mut list, 3);
+        toggle(&mut list, 1);
+        assert_eq!(list.order(), [0, 2, 5, 1, 4, 3, 6]);
+        assert_eq!(list.branch(1), [1, 4]);
+        assert_eq!(list.outline()[0].children_done, 2);
+        assert!(list.move_path(1, 2).is_none());
+        assert_eq!(
+            list.move_path(2, 5).unwrap(),
+            [list.items[2].key, list.items[5].key]
+        );
+        let checking = list.items[1].key.id;
+        assert_eq!(list.subtasks_reopened_by_undo(), [checking]);
+        let visual: Vec<_> = list
+            .outline_with_pending(|id| id == checking)
+            .into_iter()
+            .map(|row| row.index)
+            .collect();
+        assert_eq!(visual, [0, 1, 4, 2, 5, 3, 6]);
+        toggle(&mut list, 1);
+        assert!(list.subtasks_reopened_by_undo().is_empty());
+        let reopening: Vec<_> = list
+            .outline_with_pending(|id| id == checking)
+            .into_iter()
+            .map(|row| row.index)
+            .collect();
+        assert_eq!(reopening, [0, 2, 5, 1, 4, 3, 6]);
+        assert_eq!(list.order(), visual);
+        undo(&mut list);
+        assert_eq!(list.order(), [0, 2, 5, 1, 4, 3, 6]);
+        assert_eq!(list.subtasks_reopened_by_undo(), [checking]);
+        toggle(&mut list, 0);
+        assert!(list.subtasks_reopened_by_undo().is_empty());
+        list.toggle_completed();
+        assert_eq!(list.order(), [6, 0, 2, 5, 1, 4, 3]);
     }
 
     #[test]

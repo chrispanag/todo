@@ -15,7 +15,7 @@ impl Todos {
             .h(px(count as f32 * 36.))
             .overflow_y_scroll()
             .track_scroll(&draft.child_scroll);
-        for (i, child) in draft.children.iter().enumerate() {
+        for (i, child) in draft.child_rows(&self.motion) {
             let editing = child.title.read(cx).focus_handle(cx).is_focused(window);
             let existing = child.id.is_some();
             let action = if existing {
@@ -33,69 +33,82 @@ impl Todos {
                     s.bg(c.tint).child(icon(IconName::Check, 12., c.paper))
                 });
             rows = rows.child(
-                row()
-                    .group("subtask-row")
-                    .flex_none()
-                    .h(px(36.))
-                    .gap(px(5.))
-                    .child(
-                        row()
-                            .id(("child-check", i))
-                            .role(Role::CheckBox)
-                            .aria_toggled(if child.done {
-                                Toggled::True
-                            } else {
-                                Toggled::False
-                            })
-                            .aria_label("Subtask completed")
-                            .cursor_pointer()
-                            .size(px(24.))
-                            .justify_center()
-                            .child(circle)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let child = &mut this.draft.as_mut().unwrap().children[i];
-                                child.done = !child.done;
-                                this.protect_draft(cx);
-                            })),
-                    )
-                    .child(
-                        Input::new(&child.title)
-                            .aria_label("Subtask title")
-                            .appearance(false)
-                            .flex_1()
-                            .min_w_0()
-                            .when(child.done, |s| s.text_color(c.quiet)),
-                    )
-                    .child(
-                        row()
-                            .id(("child-remove", i))
-                            .role(Role::Button)
-                            .aria_label(action)
-                            .when(!editing, |s| {
-                                s.opacity(0.).group_hover("subtask-row", |s| s.opacity(1.))
-                            })
-                            .cursor_pointer()
-                            .size(px(26.))
-                            .justify_center()
-                            .rounded(px(6.))
-                            .hover(|s| s.bg(c.wash))
-                            .child(icon(
-                                if existing {
-                                    IconName::ArrowLeft
+                self.motion.slide(
+                    child.motion_id,
+                    row()
+                        .group("subtask-row")
+                        .flex_none()
+                        .h(px(36.))
+                        .gap(px(5.))
+                        .child(
+                            row()
+                                .id(("child-check", i))
+                                .role(Role::CheckBox)
+                                .aria_toggled(if child.done {
+                                    Toggled::True
                                 } else {
-                                    IconName::Close
-                                },
-                                15.,
-                                c.quiet,
-                            ))
-                            .tooltip(move |window, cx| Tooltip::new(action).build(window, cx))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let draft = this.draft.as_mut().unwrap();
-                                draft.children.remove(i);
-                                draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
-                                this.protect_draft(cx);
-                            })),
-                    ),
+                                    Toggled::False
+                                })
+                                .aria_label("Subtask completed")
+                                .cursor_pointer()
+                                .size(px(24.))
+                                .justify_center()
+                                .map(|s| match self.motion.subtask(child.motion_id) {
+                                    Some(mark) => s.child(mark.circle(16., c)),
+                                    None => s.child(circle),
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let child = &mut this.draft.as_mut().unwrap().children[i];
+                                    child.done = !child.done;
+                                    this.motion.toggle_subtask(
+                                        child.motion_id,
+                                        child.done,
+                                        cx.background_executor().now(),
+                                        cx.reduce_motion(),
+                                    );
+                                    this.protect_draft(cx);
+                                })),
+                        )
+                        .child(
+                            Input::new(&child.title)
+                                .aria_label("Subtask title")
+                                .appearance(false)
+                                .flex_1()
+                                .min_w_0()
+                                .when(child.done, |s| s.text_color(c.quiet)),
+                        )
+                        .child(
+                            row()
+                                .id(("child-remove", i))
+                                .role(Role::Button)
+                                .aria_label(action)
+                                .when(!editing, |s| {
+                                    s.opacity(0.).group_hover("subtask-row", |s| s.opacity(1.))
+                                })
+                                .cursor_pointer()
+                                .size(px(26.))
+                                .justify_center()
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(c.wash))
+                                .child(icon(
+                                    if existing {
+                                        IconName::ArrowLeft
+                                    } else {
+                                        IconName::Close
+                                    },
+                                    15.,
+                                    c.quiet,
+                                ))
+                                .tooltip(move |window, cx| Tooltip::new(action).build(window, cx))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let draft = this.draft.as_mut().unwrap();
+                                    draft.children.remove(i);
+                                    draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
+                                    this.protect_draft(cx);
+                                })),
+                        ),
+                    c.paper,
+                ),
             );
         }
         let focused = draft.new_child.read(cx).focus_handle(cx).is_focused(window);

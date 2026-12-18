@@ -84,6 +84,27 @@ private struct RowDrop: UIViewRepresentable {
     }
 }
 
+struct CompletionIcon: View {
+    static let duration = 0.21
+    static let slide = Animation.smooth(duration: 0.24)
+    let done: Bool
+    let subtask: Bool
+    var openColor: Color = .secondary
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let pop = subtask && done && !reduceMotion
+        Image(systemName: done ? "checkmark.circle.fill" : "circle")
+            .foregroundStyle(done ? Color.iris : openColor)
+            .keyframeAnimator(initialValue: 1.0, trigger: done) { content, scale in
+                content.scaleEffect(pop ? scale : 1)
+            } keyframes: { _ in
+                CubicKeyframe(1.2, duration: 0.08)
+                CubicKeyframe(1.0, duration: Self.duration - 0.08)
+            }
+    }
+}
+
 struct TodosView: View {
     @Bindable var store: TodoStore
     @Environment(\.scenePhase) private var scenePhase
@@ -133,10 +154,14 @@ struct TodosView: View {
     }
 
     private func undo() {
-        withAnimation(animation) {
+        let reopened = store.snapshot.undoReopens
+        let slide = !reopened.isEmpty && !searching && !reduceMotion
+        withAnimation(slide ? CompletionIcon.slide : animation) {
             notice = nil
             movedID = nil
-            store.perform(.undo)
+            if store.perform(.undo) {
+                for id in reopened { outline.finishing[id] = nil }
+            }
         }
     }
 
@@ -266,7 +291,7 @@ struct TodosView: View {
         var pageOutline = outline
         if !current { pageOutline.dueOnly = false }
         let projection = phone && !searching && !editMode.isEditing ? pageOutline.project(snapshot.items) : nil
-        let items = projection?.rows ?? snapshot.items
+        let items = projection?.rows ?? (searching ? snapshot.items : pageOutline.checkingOrder(snapshot.items))
         let open = items.filter { !$0.completedSection }
         let completed = items.filter(\.completedSection)
         let openCount = searching ? open.count : snapshot.items.filter { !$0.completedSection && $0.parent == nil }.count
@@ -779,9 +804,20 @@ struct TodosView: View {
     }
 
     private func toggle(_ id: UUID) {
-        let done = store.snapshot.items.first { $0.id == id }?.done == true
-        withAnimation(animation) {
-            if store.perform(.toggle(id: id)) { notify(done ? "Reopened" : "Completed") }
+        guard let todo = store.snapshot.items.first(where: { $0.id == id }) else { return }
+        let reopening = todo.parent != nil && todo.done && !searching && !reduceMotion
+        withAnimation(reopening ? CompletionIcon.slide : animation) {
+            guard store.perform(.toggle(id: id)) else { return }
+            notify(todo.done ? "Reopened" : "Completed")
+            if todo.done { outline.finishing[id] = nil }
+            guard !searching, !reduceMotion, todo.parent != nil, !todo.done,
+                  let revision = store.snapshot.items.first(where: { $0.id == id })?.revision else { return }
+            outline.finishing[id] = revision
+            Task {
+                try? await Task.sleep(for: .seconds(CompletionIcon.duration))
+                guard outline.finishing[id] == revision else { return }
+                withAnimation(reduceMotion ? nil : CompletionIcon.slide) { outline.finishing[id] = nil }
+            }
         }
     }
 
@@ -814,9 +850,8 @@ struct TodosView: View {
                 keyboardSelection = false
                 toggle(todo.id)
             } label: {
-                Image(systemName: todo.done ? "checkmark.circle.fill" : "circle")
+                CompletionIcon(done: todo.done, subtask: todo.parent != nil, openColor: .secondary.opacity(0.75))
                     .font(.system(size: phone && todo.depth > 0 ? 19 : 23, weight: .regular))
-                    .foregroundStyle(todo.done ? Color.iris : Color.secondary.opacity(0.75))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }

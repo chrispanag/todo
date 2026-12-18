@@ -33,7 +33,7 @@ Open **Details** for a new todo or edit an existing one. **Add a subtask** is be
 
 To nest an existing todo, drag its title onto the highlighted row of another todo or subtask. On iPhone and iPad, touch and hold the title first. Drop in the middle of the row to nest, or at an edge when you see a line to reorder. Open a subtask and choose **Make top-level** to move it back out.
 
-Subtasks appear indented, with their own notes, deadlines and checkboxes. A parent shows how many of its direct subtasks are complete. The open and completed counts refer to top-level todos. Completing a parent puts the whole group under **Completed** and keeps each subtask's checkbox as it was.
+Subtasks appear indented, with their own notes, deadlines and checkboxes. Completed subtasks appear below unfinished ones under the same parent. Reopening a subtask restores its place in the saved order. A parent shows how many of its direct subtasks are complete. The open and completed counts refer to top-level todos. Completing a parent puts the whole group under **Completed** and keeps each subtask's checkbox as it was.
 
 On iPhone, the first unfinished step in your saved order appears under each open parent. Check it off to see the next step. Any other steps due today or overdue stay visible with their parents. Tap the progress count to expand or collapse a group. **… → Show all subtasks** opens the full outline and **… → Show next steps** restores the compact view. Finishing the last step leaves the parent open until you check it off.
 
