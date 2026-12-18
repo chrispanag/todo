@@ -73,6 +73,23 @@ impl List {
         rows
     }
 
+    /// Convert a gap in the flattened outline to the last sibling crossed.
+    /// Both native reorder handles and pointer drags use the original order.
+    pub fn drop_slot(&self, order: &[usize], from: usize, gap: usize) -> Option<usize> {
+        let start = order.iter().position(|&i| i == from)?;
+        let sibling = |&&i: &&usize| self.items[from].todo.sibling_of(&self.items[i].todo);
+        if gap <= start {
+            order[gap..start].iter().find(sibling).copied()
+        } else {
+            order
+                .get(start + 1..gap)?
+                .iter()
+                .rev()
+                .find(sibling)
+                .copied()
+        }
+    }
+
     pub fn branch(&self, index: usize) -> Vec<usize> {
         let rows = self.outline();
         let mut branch = rows.iter().skip_while(|r| r.index != index);

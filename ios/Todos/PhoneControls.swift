@@ -272,7 +272,7 @@ struct StepDisclosure: View {
 
     var body: some View {
         let count = todo.subtasks.count
-        let done = todo.subtasks.filter(\.done).count
+        let done = todo.childrenDone
         Button(action: toggle) {
             HStack(spacing: 5) {
                 ZStack {
@@ -297,17 +297,19 @@ struct StepDisclosure: View {
 }
 
 struct PhoneDeadlineSheet: View {
-    let todo: Todo
+    let title: String
+    let deadline: Deadline?
     let save: (String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var date: Date
     @State private var timed: Bool
 
-    init(todo: Todo, save: @escaping (String) -> Bool) {
-        self.todo = todo
+    init(title: String, deadline: Deadline?, save: @escaping (String) -> Bool) {
+        self.title = title
+        self.deadline = deadline
         self.save = save
-        let input = todo.deadline?.input
-        let includesTime = input?.contains(" ") == true
+        let input = deadline?.input
+        let includesTime = deadline?.timed == true
         _timed = State(initialValue: includesTime)
         _date = State(initialValue: DeadlinePicker.initialDate(input, timed: includesTime))
     }
@@ -320,11 +322,11 @@ struct PhoneDeadlineSheet: View {
                 Section {
                     Button("Today", systemImage: "sun.max") { preset("today") }
                     Button("Tomorrow", systemImage: "calendar") { preset("tomorrow") }
-                    if todo.deadline != nil {
+                    if deadline != nil {
                         Button("Remove deadline", systemImage: "xmark", role: .destructive) { commit("") }
                     }
                 } header: {
-                    Text(todo.title).textCase(nil)
+                    Text(title).textCase(nil)
                 }
                 Section {
                     DatePicker("Date", selection: $date, displayedComponents: .date)

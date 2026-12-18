@@ -396,7 +396,7 @@ fn drop_slot(
     }
     let order = list.order();
     let open = list.open_row_count();
-    let mut target = None;
+    let mut gap = 0;
     for (row, &i) in order.iter().enumerate() {
         let rect = bounds(row + usize::from(row >= open))?;
         // Reserve the middle of the row for nesting. The edges still show
@@ -405,13 +405,8 @@ fn drop_slot(
         if y >= rect.top() + edge && y < rect.bottom() - edge {
             return list.can_nest(from, i).then_some(DropTarget::Nest(i));
         }
-        if !source.todo.sibling_of(&list.items[i].todo) {
-            continue;
-        }
-        if i < from && y <= rect.center().y {
-            target.get_or_insert((i, false));
-        } else if i > from && y >= rect.center().y {
-            target = Some((i, true));
+        if y >= rect.center().y {
+            gap = row + 1;
         }
     }
     if list.completed_count() > 0 {
@@ -420,7 +415,8 @@ fn drop_slot(
             return None;
         }
     }
-    let (to, below) = target?;
+    let to = list.drop_slot(&order, from, gap)?;
+    let below = to > from;
     let line = if below { *list.branch(to).last()? } else { to };
     Some(DropTarget::Reorder { to, line, below })
 }

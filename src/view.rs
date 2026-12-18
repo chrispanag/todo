@@ -926,15 +926,9 @@ impl Todos {
         cx: &mut Context<Self>,
         c: Colors,
     ) -> Div {
-        let has_title = draft.has_title(cx);
         let now = Local::now().naive_local();
         let deadline = draft.resolved_deadline;
-        let valid = has_title
-            && deadline.is_ok()
-            && draft
-                .children
-                .iter()
-                .all(|s| !s.title.read(cx).value().trim().is_empty());
+        let valid = draft.snapshot(cx).validate(now).is_ok();
         let (hint, color) = match deadline {
             Err(message) => (message.to_owned(), c.late),
             Ok(None) => ("Try “next Monday” or “tomorrow at 9am”".to_owned(), c.quiet),
@@ -1208,9 +1202,7 @@ impl Render for Todos {
         {
             Some(message)
         } else if self.draft_changed() {
-            Some(
-                "This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.",
-            )
+            Some(model::CONFLICT)
         } else {
             self.save_error.as_deref()
         };

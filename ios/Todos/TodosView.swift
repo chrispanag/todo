@@ -91,15 +91,14 @@ struct TodosView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var completedExpanded: Bool { store.snapshot.completedExpanded }
     @State private var editMode = EditMode.inactive
-    @State private var searching = false
-    @State private var searchSelection: UUID?
+    private var searching: Bool { store.searching }
     @State private var searchFocusRequest = 0
     @State private var adding = false
     @State private var title = ""
     @State private var quickDeadline: Deadline?
     @State private var outline = PhoneOutline()
     @State private var paging = PhonePaging()
-    @State private var deadlineTodo: Todo?
+    @State private var deadlineDraft: Draft?
     @State private var keyboardSelection = false
     @State private var notice: UndoNotice?
     @State private var dropTarget: TodoView?
@@ -193,9 +192,9 @@ struct TodosView: View {
                 pendingView = store.snapshot.view.other
             }
         }
-        .sheet(item: $deadlineTodo) { todo in
-            PhoneDeadlineSheet(todo: todo) { input in
-                var draft = Draft(original: todo)
+        .sheet(item: $deadlineDraft) { original in
+            PhoneDeadlineSheet(title: original.title, deadline: try? store.preview(original.resolved ?? "")) { input in
+                var draft = original
                 draft.deadline = input
                 draft.resolved = nil
                 guard store.perform(.save(draft: draft)) else { return false }
@@ -208,7 +207,7 @@ struct TodosView: View {
                 Button("OK", role: .cancel) {}
             } message: { Text(store.saveError ?? "") }
         }
-        .sheet(isPresented: $showAbout) { AboutTodos() }
+        .sheet(isPresented: $showAbout) { AboutTodos(credits: store.settings?.credits ?? []) }
         .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json,
                       defaultFilename: store.snapshot.view.rawValue) { result in
             if case .failure(let error) = result { exportError = error.localizedDescription }
@@ -222,13 +221,13 @@ struct TodosView: View {
             Button("OK", role: .cancel) {}
         } message: { Text(exportError ?? "") }
         .alert("Couldn’t save changes", isPresented: Binding(
-            get: { editor == nil && deadlineTodo == nil && store.saveError != nil },
+            get: { editor == nil && deadlineDraft == nil && store.saveError != nil },
             set: { if !$0 { store.saveError = nil } }
         )) {
             Button("OK", role: .cancel) {}
         } message: { Text(store.saveError ?? "") }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else {
+        .task(id: scenePhase == .active && store.settings != nil) {
+            guard scenePhase == .active, let interval = store.settings?.pollSeconds else {
                 // A released swipe still owns the session until it finishes.
                 if !paging.settling { paging.reset() }
                 return
@@ -238,7 +237,7 @@ struct TodosView: View {
             // Gate restored drafts on first activation without refocusing on every foreground event.
             hasBeenActive = true
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
                 if paging.progress == 0 && !paging.settling { store.perform(.poll) }
             }
         }
@@ -269,12 +268,10 @@ struct TodosView: View {
         let items = projection?.rows ?? snapshot.items
         let open = items.filter { !$0.completedSection }
         let completed = items.filter(\.completedSection)
-        let openCount = searching ? open.count : snapshot.items.filter { !$0.completedSection && $0.parent == nil }.count
-        let completedCount = searching ? completed.count : completed.filter { $0.parent == nil }.count
         let view = snapshot.view
         let list = todoList(snapshot, open: open, completed: completed)
         return VStack(spacing: 0) {
-            header(view, open: openCount, completed: completedCount, projection: projection)
+            header(view, open: snapshot.openCount, completed: snapshot.completedCount, projection: projection)
             if !phone { viewSwitcher }
             if searching { searchField }
             if phone {
@@ -400,8 +397,6 @@ struct TodosView: View {
         notice = nil
         outline.dueOnly = false
         keyboardSelection = false
-        searching = false
-        searchSelection = nil
         movedID = nil
         dropTarget = nil
         editMode = .inactive
@@ -448,7 +443,7 @@ struct TodosView: View {
                     }
                     rows(open, in: snapshot.view, searching: searching, selection: selection, dueOnly: dueOnly)
                     if !completed.isEmpty {
-                        completedHeader(count: searching ? completed.count : completed.filter { $0.parent == nil }.count,
+                        completedHeader(count: snapshot.completedCount,
                                         expanded: completedExpanded || searching, searching: searching)
                         if completedExpanded || searching {
                             rows(completed, in: snapshot.view, searching: searching, selection: selection, dueOnly: dueOnly)
@@ -531,8 +526,7 @@ struct TodosView: View {
                         guard !paging.settling else { return }
                         if adding && !minimizeDraft() { return }
                         notice = nil
-                        searchSelection = store.snapshot.selected
-                        withAnimation(animation) { searching = true }
+                        withAnimation(animation) { store.beginSearch() }
                     } label: {
                         Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
                     }
@@ -615,37 +609,17 @@ struct TodosView: View {
         }
     }
 
-    private var currentHit: UUID? {
-        if let searchSelection, store.snapshot.items.contains(where: { $0.id == searchSelection }) {
-            return searchSelection
-        }
-        return store.snapshot.items.first(where: { !$0.completedSection })?.id ?? store.snapshot.items.first?.id
-    }
+    private var currentHit: UUID? { store.snapshot.hit }
 
     private func step(_ offset: Int) {
-        if searching {
-            let items = store.snapshot.items
-            let results = items.filter { !$0.completedSection } + items.filter(\.completedSection)
-            guard let hit = currentHit, let index = results.firstIndex(where: { $0.id == hit }) else { return }
-            searchSelection = results[min(max(0, index + offset), results.count - 1)].id
-        } else if let projection = phoneProjection {
-            var rows = projection.rows.filter { !$0.completedSection }
-            if completedExpanded { rows += projection.rows.filter(\.completedSection) }
-            guard !rows.isEmpty else { return }
-            let index = rows.firstIndex { $0.id == store.snapshot.selected }
-            let next = index.map { min(max(0, $0 + offset), rows.count - 1) } ?? 0
-            keyboardSelection = true
-            store.perform(.select(id: rows[next].id))
-        } else {
-            store.perform(.step(offset: offset))
-        }
+        let visible = phoneProjection?.rows.map(\.id)
+        if visible != nil { keyboardSelection = true }
+        store.perform(.step(offset: offset, visible: visible))
     }
 
     private func showResult(_ id: UUID) {
         guard store.perform(.select(id: id)) else { return }
         if phone { outline.reveal(id, in: store.snapshot.items) }
-        searching = false
-        searchSelection = nil
     }
 
     private func preview(_ text: String, match: Snippet?) -> Text {
@@ -658,10 +632,8 @@ struct TodosView: View {
 
     private func edit(_ todo: Todo?, deadline: Bool = false) {
         if let todo {
-            guard store.perform(.select(id: todo.id)) else { return }
-            searching = false
-            searchSelection = nil
-            editor = Draft(original: todo)
+            guard let draft = store.edit(todo), store.perform(.select(id: todo.id)) else { return }
+            editor = draft
         } else {
             let draft = newDraft(quick: false)
             guard store.protect(draft) else { return }
@@ -679,11 +651,17 @@ struct TodosView: View {
 
     // Keep commands outside lazy List cells so they also work after scrolling.
     @ViewBuilder private var shortcuts: some View {
-        if editor == nil && deadlineTodo == nil && !showingOptions && !showAbout && !exporting && !editMode.isEditing {
+        if editor == nil && deadlineDraft == nil && !showingOptions && !showAbout && !exporting && !editMode.isEditing {
             Group {
-                if !adding {
-                    Button("Previous todo") { step(-1) }.keyboardShortcut(.upArrow, modifiers: [])
-                    Button("Next todo") { step(1) }.keyboardShortcut(.downArrow, modifiers: [])
+                let visibleSelection = store.snapshot.selected.map { id in
+                    phoneProjection?.rows.contains(where: { $0.id == id }) ?? true
+                } ?? false
+                if !adding && !searching {
+                    ListKeys(step: step, move: { offset in
+                        if visibleSelection { store.perform(.moveSelected(offset: offset)) }
+                    }, toggle: {
+                        if visibleSelection, let id = store.snapshot.selected { toggle(id) }
+                    })
                 }
                 if searching {
                     Button("Find again") { searchFocusRequest += 1 }.keyboardShortcut("f")
@@ -694,9 +672,6 @@ struct TodosView: View {
                     }
                     Button("Toggle completed") { store.perform(.toggleCompleted) }
                         .keyboardShortcut("c", modifiers: [.command, .shift])
-                    let visibleSelection = store.snapshot.selected.map { id in
-                        phoneProjection?.rows.contains(where: { $0.id == id }) ?? true
-                    } ?? false
                     if !phone || adding || visibleSelection || store.snapshot.selected == nil {
                         Button("Edit deadline") { edit(adding ? nil : store.snapshot.selection, deadline: true) }
                             .keyboardShortcut("d")
@@ -707,19 +682,12 @@ struct TodosView: View {
                         Button("Edit todo") {
                             if let todo = store.snapshot.selection { edit(todo) }
                         }.keyboardShortcut(.return, modifiers: [])
-                        Button("Toggle completion") {
-                            if let id = store.snapshot.selected { toggle(id) }
-                        }.keyboardShortcut(.space, modifiers: [])
                         Button("Delete todo") {
                             if let id = store.snapshot.selected { delete(id) }
                         }.keyboardShortcut(.delete, modifiers: .command)
                         Button("Move to other list") {
                             if let id = store.snapshot.selected { transfer(id, to: store.snapshot.view.other) }
                         }.keyboardShortcut("m", modifiers: [.command, .shift])
-                        Button("Move up") { store.perform(.moveSelected(offset: -1)) }
-                            .keyboardShortcut(.upArrow, modifiers: .option)
-                        Button("Move down") { store.perform(.moveSelected(offset: 1)) }
-                            .keyboardShortcut(.downArrow, modifiers: .option)
                     }
                 }
             }
@@ -740,7 +708,6 @@ struct TodosView: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 SearchInput(query: $store.query, focusRequest: searchFocusRequest, step: step, submit: revealHit)
                 .fixedSize(horizontal: false, vertical: true)
-                .onChange(of: store.query) { _, _ in searchSelection = nil }
                 if !store.query.isEmpty {
                     Button {
                         store.query = ""
@@ -753,9 +720,7 @@ struct TodosView: View {
             .frame(minHeight: 44)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 13))
             Button("Cancel") {
-                store.query = ""
-                searchSelection = nil
-                withAnimation(animation) { searching = false }
+                withAnimation(animation) { store.endSearch() }
             }
             .keyboardShortcut(.cancelAction)
         }
@@ -793,7 +758,7 @@ struct TodosView: View {
 
     private func deadlineLabel(_ deadline: Deadline, done: Bool) -> some View {
         HStack(spacing: 5) {
-            Image(systemName: phone && deadline.input.contains(" ") ? "clock" : "calendar")
+            Image(systemName: phone && deadline.timed ? "clock" : "calendar")
                 .accessibilityHidden(true)
             Text(deadline.label)
         }
@@ -824,7 +789,7 @@ struct TodosView: View {
             VStack(alignment: .leading, spacing: 0) {
                 titleButton(todo, selected: selected, disclose: disclose, searching: searching)
                 if phone && !searching, let deadline = todo.deadline {
-                    Button { deadlineTodo = todo } label: {
+                    Button { deadlineDraft = store.edit(todo) } label: {
                         deadlineLabel(deadline, done: todo.done)
                             .frame(minHeight: 44, alignment: .topLeading)
                             .contentShape(Rectangle())
@@ -887,7 +852,7 @@ struct TodosView: View {
                     .tint(.iris)
             } else {
                 Button("Deadline", systemImage: "calendar") {
-                    if phone { deadlineTodo = todo } else { edit(todo, deadline: true) }
+                    if phone { deadlineDraft = store.edit(todo) } else { edit(todo, deadline: true) }
                 }
                     .tint(.iris)
             }
@@ -906,7 +871,7 @@ struct TodosView: View {
                         .foregroundStyle(todo.done ? .secondary : .primary)
                         .lineLimit(3)
                     if !disclose && !todo.subtasks.isEmpty {
-                        let done = todo.subtasks.filter(\.done).count
+                        let done = todo.childrenDone
                         Text("\(done)/\(todo.subtasks.count)")
                             .font(.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(.secondary)
@@ -1022,7 +987,7 @@ struct TodosView: View {
                     }
                 } else if hasQuickDraft {
                     Button(action: startAdding) {
-                        Label("Draft · \(trimmedTitle.isEmpty ? "New todo" : title)", systemImage: "pencil")
+                        Label("Draft · \(hasTitle ? title : "New todo")", systemImage: "pencil")
                             .lineLimit(1)
                         Spacer()
                         Image(systemName: "chevron.right")
@@ -1101,7 +1066,7 @@ struct TodosView: View {
                         .frame(minWidth: 48, minHeight: 44)
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("Add & close")
-                        .disabled(trimmedTitle.isEmpty)
+                        .disabled(!hasTitle)
                 } else {
                     Button {
                         add(another: true)
@@ -1111,7 +1076,7 @@ struct TodosView: View {
                             .frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Add todo")
-                    .disabled(trimmedTitle.isEmpty)
+                    .disabled(!hasTitle)
                 }
             }
             .padding(.leading, 14)
@@ -1147,7 +1112,7 @@ struct TodosView: View {
                 Button("Deadline", systemImage: "calendar") { edit(nil, deadline: true) }
                     .labelStyle(.iconOnly)
                     .frame(minWidth: phone ? 44 : 36, minHeight: 44)
-                if !phone && !trimmedTitle.isEmpty {
+                if !phone && hasTitle {
                     Button("Add & close") { add(another: false) }
                         .fontWeight(.semibold)
                         .keyboardShortcut(.return, modifiers: .command)
@@ -1162,11 +1127,9 @@ struct TodosView: View {
         .padding(.horizontal, phone ? 8 : 0)
     }
 
-    private var trimmedTitle: String {
-        title.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    private var hasTitle: Bool { !title.isEmpty && store.status(Draft(title: title)).valid }
 
-    private var hasQuickDraft: Bool { !trimmedTitle.isEmpty || quickDeadline != nil }
+    private var hasQuickDraft: Bool { hasTitle || quickDeadline != nil }
 
     private var quickDraft: Draft { newDraft(quick: true) }
 
@@ -1178,7 +1141,7 @@ struct TodosView: View {
     }
 
     private func add(another: Bool) {
-        guard !trimmedTitle.isEmpty else { cancelAdding(); return }
+        guard hasTitle else { cancelAdding(); return }
         guard store.perform(.save(draft: quickDraft)) else { return }
         outline.dueOnly = false
         quickDeadline = nil

@@ -46,7 +46,7 @@ struct StoreTests {
         precondition(recovered.count == 1 && recovered[0].quick && recovered[0].title == quick.title)
         precondition(recovery.discard(editing: false) && store.drafts().isEmpty)
         let due = try store.preview("tomorrow at noon")!
-        precondition(due.input.hasSuffix(" 12:00") && due.label == "Tomorrow · 12:00")
+        precondition(due.timed && due.input.hasSuffix(" 12:00") && due.label == "Tomorrow · 12:00")
         let empty = try store.preview("  ")
         precondition(empty == nil)
         do {
@@ -76,14 +76,14 @@ struct StoreTests {
         precondition(store.perform(.toggle(id: first.id)))
         store.query = "MILK"
         precondition(store.snapshot.items.count == 1 && store.snapshot.items[0].done)
-        var edit = Draft(original: store.snapshot.items[0])
+        var edit = store.edit(store.snapshot.items[0])!
         edit.title = "Edited"
         edit.deadline = ""
         edit.resolved = nil
         precondition(store.perform(.save(draft: edit)))
         let edited = store.snapshot.items[0]
         precondition(edited.title == "Edited" && edited.done && edited.deadline == nil)
-        store.query = ""
+        store.endSearch()
         precondition(store.perform(.toggle(id: first.id)))
         store.move(IndexSet(integer: 0), to: 2, in: store.snapshot.items)
         precondition(store.snapshot.items.map(\.id) == [second.id, first.id])
@@ -157,24 +157,24 @@ struct StoreTests {
         precondition(!store.perform(.nest(id: trip.id, parent: passport.id)))
         store.query = "milk"
         precondition(store.snapshot.items.matches([nested]))
-        var promote = Draft(original: nested)
+        var promote = store.edit(nested)!
         promote.promote = true
         precondition(store.perform(.save(draft: promote)))
         precondition(store.snapshot.items.matches([passport]))
-        store.query = ""
+        store.endSearch()
         precondition(store.perform(.undo) && store.snapshot.items[2].matches(nested))
         precondition(store.perform(.undo) && store.snapshot.items.last!.matches(passport))
         precondition(store.perform(.undo) && store.snapshot.items.first!.matches(trip))
         precondition(store.perform(.undo) && store.snapshot.items.isEmpty)
 
         precondition(store.perform(.save(draft: tripDraft)))
-        var checklist = Draft(original: store.snapshot.items[0])
+        var checklist = store.edit(store.snapshot.items[0])!
         checklist.subtasks[0].value.done = true
         checklist.newSubtask = "Call hotel"
         precondition(store.protect(checklist))
         let resume = TodoStore(folder: folder)
         let restoredEdit = resume.drafts()[0]
-        precondition(!restoredEdit.conflicts(with: resume.snapshot.items))
+        precondition(resume.status(restoredEdit).conflict == nil)
         precondition(restoredEdit.subtasks[0].value.id == store.snapshot.items[1].id)
         precondition(restoredEdit.subtasks[0].value.done && restoredEdit.newSubtask == "Call hotel")
         precondition(!resume.snapshot.items[1].done && !resume.snapshot.canUndo)
@@ -184,6 +184,7 @@ struct StoreTests {
 
         let blocked = TodoStore(folder: folder.appending(path: "todos.sqlite3"))
         precondition(blocked.loadError != nil)
+        try checkSharedRules(in: folder.appending(path: "rules"))
         try checkNavigation(in: folder.appending(path: "navigation"))
         try checkPhoneOutline(in: folder.appending(path: "phone"))
         try checkCommands(in: folder.appending(path: "commands"))
@@ -234,7 +235,7 @@ struct StoreTests {
         precondition(store.perform(.save(draft: due)))
         let board = store.snapshot.items.last!
         precondition(store.perform(.nest(id: board.id, parent: travel.id)))
-        var late = Draft(original: checkIn)
+        var late = store.edit(checkIn)!
         late.deadline = "2020-01-01"
         precondition(store.perform(.save(draft: late)))
         precondition(visible() == ["Trip", "Pack", "Travel", "Board", "Check in"])
@@ -261,6 +262,49 @@ struct StoreTests {
         precondition(recovered.quick && recovered.resolved == quick.resolved)
         precondition(restored.perform(.save(draft: recovered)))
         precondition(restored.snapshot.items.last?.deadline?.input == quick.resolved)
+    }
+
+    @MainActor private static func checkSharedRules(in folder: URL) throws {
+        let store = TodoStore(folder: folder)
+        precondition(store.settings?.credits.count == 3 && store.settings?.pollSeconds == 2)
+        let empty = " \u{200B}\t"
+        precondition(!store.status(Draft(title: empty)).valid)
+        precondition(!store.perform(.save(draft: Draft(title: empty))))
+        precondition(store.subtask(empty) == nil)
+        var draft = Draft(title: "Trip")
+        draft.subtasks = [Draft.Child(value: store.subtask("  Café  ")!)]
+        draft.subtasks[0].value.done = true
+        draft.deadline = "tomorrow"
+        precondition(store.status(draft).valid && store.perform(.save(draft: draft)))
+        let parent = store.snapshot.items[0], child = store.snapshot.items[1]
+        precondition(parent.childrenDone == 1 && parent.deadline?.timed == false)
+        precondition(child.title == "Café" && store.snapshot.openCount == 1)
+        let edit = store.edit(parent)!
+        let writer = TodoStore(folder: folder)
+        var rename = writer.edit(child)!
+        // Canonically equivalent strings compare equal in Swift, but Rust
+        // detects the byte change in the original checklist.
+        rename.title = "Cafe\u{301}"
+        precondition(writer.perform(.save(draft: rename)))
+        precondition(store.perform(.poll) && store.status(edit).conflict != nil)
+        precondition(!store.perform(.save(draft: edit)))
+
+        precondition(store.perform(.save(draft: Draft(title: "Train"))))
+        let train = store.snapshot.items.last!
+        precondition(store.perform(.select(id: parent.id)))
+        precondition(store.perform(.step(offset: 1, visible: [parent.id, train.id])))
+        precondition(store.snapshot.selected == train.id)
+        precondition(store.perform(.toggle(id: train.id)))
+        precondition(store.snapshot.openCount == 1 && store.snapshot.completedCount == 1)
+        precondition(store.perform(.select(id: parent.id)))
+        store.beginSearch()
+        precondition(store.snapshot.hit == parent.id && store.snapshot.openCount == 2)
+        store.query = "tr"
+        precondition(store.perform(.step(offset: 1)) && store.snapshot.hit == train.id)
+        precondition(store.perform(.step(offset: 1)) && store.snapshot.hit == train.id)
+        precondition(store.perform(.read) && store.snapshot.hit == train.id)
+        store.endSearch()
+        precondition(!store.searching && store.snapshot.selected == parent.id)
     }
 
     @MainActor private static func checkNavigation(in folder: URL) throws {
@@ -323,15 +367,15 @@ struct StoreTests {
         let second = TodoStore(folder: folder)
         precondition(second.snapshot.view == .work)
         let todo = second.snapshot.items[0]
-        var stale = Draft(original: todo)
+        var stale = store.edit(todo)!
         stale.title = "My version"
-        var changes = Draft(original: todo)
+        var changes = second.edit(todo)!
         changes.description = "Check\n🚉 Athens train"
         changes.newSubtask = "Book"
         precondition(second.perform(.save(draft: changes)))
         precondition(second.perform(.toggle(id: todo.id)))
         precondition(!store.perform(.save(draft: stale)))
-        precondition(stale.conflicts(with: store.snapshot.items))
+        precondition(store.status(stale).conflict != nil)
         store.query = "ATHENS"
         precondition(store.snapshot.items.first?.descriptionMatch?.matched == "Athens")
         let json = try JSONSerialization.jsonObject(with: store.export()) as! [[String: Any]]
@@ -339,7 +383,7 @@ struct StoreTests {
         precondition(json[0]["id"] == nil && json[0]["revision"] == nil)
         let children = json[0]["subtasks"] as! [[String: Any]]
         precondition(children.first?["title"] as? String == "Book")
-        store.query = ""
+        store.endSearch()
         precondition(store.perform(.save(draft: stale, asNew: true)))
         precondition(store.snapshot.items.map(\.title) == ["Project", "Book", "My version"])
         precondition(second.perform(.read) && second.snapshot.items.count == 3)

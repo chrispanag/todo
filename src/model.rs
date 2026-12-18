@@ -3,7 +3,7 @@ mod draft;
 mod outline;
 mod search;
 
-pub use draft::{DraftOrigin, TodoDraft};
+pub use draft::{CONFLICT, DraftIssue, DraftOrigin, TodoDraft, trim_title};
 pub use outline::{OutlineRow, Subtask};
 pub use search::{SearchResults, excerpt};
 
@@ -277,7 +277,18 @@ impl List {
     }
 
     pub fn step(&mut self, offset: isize) {
-        let order = self.order();
+        self.step_visible(offset, None);
+    }
+
+    /// The compact phone outline may hide some rows, but never changes their order.
+    pub fn step_visible(&mut self, offset: isize, visible: Option<&HashSet<Uuid>>) {
+        let mut order = self.order();
+        if let Some(ids) = visible {
+            order.retain(|&i| ids.contains(&self.items[i].key.id));
+            if order.is_empty() {
+                return;
+            }
+        }
         if let Some(pos) = order.iter().position(|&i| Some(i) == self.selected) {
             let next = pos.saturating_add_signed(offset).min(order.len() - 1);
             self.selected = Some(order[next]);

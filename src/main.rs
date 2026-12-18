@@ -14,9 +14,9 @@ use gpui_component::{
 };
 use std::time::Duration;
 #[cfg(test)]
-use todolist::model::Record;
+use todolist::model::{Record, Todo};
 use todolist::{
-    model::{self, Deadline, DraftOrigin, Key, List, Subtask, Todo, TodoDraft, TodoView},
+    model::{self, Deadline, DraftIssue, DraftOrigin, Key, List, Subtask, TodoDraft, TodoView},
     storage::Store,
 };
 
@@ -97,18 +97,12 @@ fn main() -> anyhow::Result<()> {
                 .next()
                 .and_then(|s| s.into_string().ok())
                 .unwrap_or_default();
-            let title = title.trim();
+            let title = model::trim_title(&title);
             anyhow::ensure!(
                 !title.is_empty() && args.next().is_none(),
                 "Usage: todolist --add <title>"
             );
-            Store::local_for(view)?.write(
-                None,
-                Some(&Todo {
-                    title: title.into(),
-                    ..Todo::default()
-                }),
-            )?;
+            Store::local_for(view)?.add_title(view, title)?;
             return Ok(());
         }
         _ => {}
@@ -276,7 +270,7 @@ impl Draft {
     }
 
     fn has_title(&self, cx: &App) -> bool {
-        !self.title.read(cx).value().trim().is_empty()
+        !model::trim_title(&self.title.read(cx).value()).is_empty()
     }
 
     fn focus_deadline(&self, window: &mut Window, cx: &mut App) {
@@ -360,7 +354,9 @@ impl Todos {
         .detach();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
+                cx.background_executor()
+                    .timer(Duration::from_secs(todolist::POLL_SECONDS))
+                    .await;
                 if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
                     break;
                 }
@@ -665,13 +661,7 @@ impl Todos {
 
     fn add_subtask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = &mut self.draft else { return };
-        let title = draft.new_child.read(cx).value().trim().to_owned();
-        if !title.is_empty() {
-            let item = Subtask {
-                id: None,
-                title,
-                done: false,
-            };
+        if let Some(item) = Subtask::pending(&draft.new_child.read(cx).value()) {
             draft.children.push(ChildInput::new(&item, window, cx));
             draft.child_scroll.scroll_to_item(draft.children.len() - 1);
             draft
@@ -696,31 +686,25 @@ impl Todos {
         let (Some(draft), Some(store)) = (&mut self.draft, &mut self.store) else {
             return;
         };
-        if !draft.has_title(cx) {
-            if draft.quick {
-                self.close_editor(window, cx);
-            } else {
-                draft.title.read(cx).focus_handle(cx).focus(window, cx);
+        let snapshot = draft.snapshot(cx);
+        let now = Local::now().naive_local();
+        if let Err(issue) = snapshot.validate(now) {
+            match issue {
+                DraftIssue::Title if draft.quick => self.close_editor(window, cx),
+                DraftIssue::Title => draft.title.read(cx).focus_handle(cx).focus(window, cx),
+                DraftIssue::Deadline(_) => draft.focus_deadline(window, cx),
+                DraftIssue::Subtask(i) => {
+                    draft.children[i]
+                        .title
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(window, cx);
+                    draft.child_scroll.scroll_to_item(i);
+                }
             }
             return;
         }
-        if draft.resolved_deadline.is_err() {
-            draft.focus_deadline(window, cx);
-            return;
-        }
-        for (i, child) in draft.children.iter().enumerate() {
-            if child.title.read(cx).value().trim().is_empty() {
-                child.title.read(cx).focus_handle(cx).focus(window, cx);
-                draft.child_scroll.scroll_to_item(i);
-                return;
-            }
-        }
-        if let Err(error) = store.save_draft(
-            &mut self.list,
-            &draft.snapshot(cx),
-            as_new,
-            Local::now().naive_local(),
-        ) {
+        if let Err(error) = store.save_draft(&mut self.list, &snapshot, as_new, now) {
             self.write_failed(error, cx);
             return;
         }
@@ -799,10 +783,9 @@ impl Todos {
         let (Some(store), Some(path)) = (&mut self.store, path) else {
             return;
         };
-        match store.reorder(&path) {
-            Ok(inverse) => {
+        match store.move_todo(&mut self.list, &path) {
+            Ok(()) => {
                 self.motion.settle();
-                self.list.apply_move(inverse, false);
                 self.save_error = None;
                 self.reveal(cx);
             }
@@ -812,13 +795,10 @@ impl Todos {
 
     fn toggle(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(store) = &mut self.store else { return };
-        let item = &self.list.items[i];
-        let mut todo = item.todo.clone();
-        todo.done = !todo.done;
-        match store.write(Some(item.key), Some(&todo)) {
-            Ok(key) => {
-                self.motion.toggled(&self.list, &self.scroll, i, cx);
-                self.list.apply(key, Some(todo));
+        match store.toggle(&mut self.list, i, |list| {
+            self.motion.toggled(list, &self.scroll, i, cx);
+        }) {
+            Ok(()) => {
                 self.save_error = None;
                 self.reveal(cx);
             }
@@ -830,8 +810,7 @@ impl Todos {
         let (Some(store), Some(i)) = (&mut self.store, self.list.selected) else {
             return;
         };
-        let key = self.list.items[i].key;
-        match store.save_details(&mut self.list, Some(key), None, &[]) {
+        match store.delete(&mut self.list, i) {
             Ok(()) => {
                 self.motion.settle();
                 self.save_error = None;
