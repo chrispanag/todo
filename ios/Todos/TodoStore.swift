@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 struct Deadline: Decodable, Equatable {
     enum Urgency: String, Decodable {
@@ -118,6 +119,7 @@ enum Action: Encodable {
     case step(offset: Int)
     case moveSelected(offset: Int)
     case toggleCompleted
+    case previewOther
     case switchView(view: TodoView)
     case preview(input: String)
     case drafts
@@ -146,10 +148,10 @@ private struct StoreError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-// Each session owns a Rust connection, lists and undo stacks. The UI uses its
-// session on the main actor. Each Shortcuts invocation gets a separate session.
-private final class Session {
-    let handle: OpaquePointer
+// Each session owns a Rust connection, lists and undo stacks. A committed
+// swipe can use it off the main actor. Rust requires exclusive access.
+private final class Session: Sendable {
+    private let handle: OSAllocatedUnfairLock<OpaquePointer>
 
     init(folder: URL) throws {
         var result: OpaquePointer?
@@ -158,10 +160,10 @@ private final class Session {
             throw StoreError(message: String(cString: error))
         }
         guard let result else { throw StoreError(message: "Couldn’t open Todos.") }
-        handle = result
+        handle = OSAllocatedUnfairLock(uncheckedState: result)
     }
 
-    deinit { todos_close(handle) }
+    deinit { handle.withLockUnchecked { todos_close($0) } }
 
     func run<T: Decodable>(_ action: Action, query: String) throws -> T {
         try JSONDecoder().decode(T.self, from: response(action, query: query))
@@ -170,7 +172,9 @@ private final class Session {
     func response(_ action: Action, query: String = "") throws -> Data {
         let data = try JSONEncoder().encode(Request(action: action, query: query))
         var result: UnsafeMutablePointer<CChar>?
-        if let error = todos_run(handle, String(decoding: data, as: UTF8.self), &result) {
+        let request = String(decoding: data, as: UTF8.self)
+        let error = handle.withLockUnchecked { todos_run($0, request, &result) }
+        if let error {
             defer { todos_free(error) }
             throw StoreError(message: String(cString: error))
         }
@@ -198,8 +202,9 @@ struct TodoCommands {
 @MainActor @Observable
 final class TodoStore {
     private let folder: URL
-    private var session: Session?
+    @ObservationIgnored private var session: Session?
     private(set) var snapshot = Snapshot()
+    private(set) var otherSnapshot: Snapshot?
     private(set) var loadError: String?
     var saveError: String?
     private var searchText = ""
@@ -230,6 +235,39 @@ final class TodoStore {
             loadError = nil
         } catch {
             loadError = error.localizedDescription
+        }
+    }
+
+    // Only iPhone opts into keeping the adjacent page ready. A failed preview
+    // must not block a real switch, which does its own read and reports errors.
+    func prepareOther() {
+        otherSnapshot = try? session?.run(.previewOther, query: "")
+    }
+
+    // The preference write waits for disk. Start it only on a committed
+    // release, and publish both snapshots together once the slide finishes.
+    // Lend the session exclusively so no command can target the wrong list.
+    func beginSwipeSwitch() -> Task<@MainActor () -> Bool, Never>? {
+        guard let session, let target = otherSnapshot?.view, target != snapshot.view else { return nil }
+        self.session = nil
+        return Task.detached(priority: .userInitiated) { [self] in
+            let result = Result { () -> (Snapshot, Snapshot?) in
+                let next: Snapshot = try session.run(.switchView(view: target), query: "")
+                let other: Snapshot? = try? session.run(.previewOther, query: "")
+                return (next, other)
+            }
+            return { @MainActor [self] in
+                self.session = session
+                do {
+                    (snapshot, otherSnapshot) = try result.get()
+                    searchText = ""
+                    saveError = nil
+                    return true
+                } catch {
+                    saveError = error.localizedDescription
+                    return false
+                }
+            }
         }
     }
 
@@ -277,6 +315,12 @@ final class TodoStore {
         do {
             if let updated: Snapshot = try session.run(action, query: query) {
                 snapshot = updated
+                if otherSnapshot != nil {
+                    switch action {
+                    case .transfer, .undo, .switchView, .poll: prepareOther()
+                    default: break
+                    }
+                }
             }
             switch action {
             case .switchView, .select:
@@ -296,26 +340,28 @@ final class TodoStore {
         }
     }
 
-    func drop(_ id: UUID, relativeTo target: Todo, below: Bool) {
+    @discardableResult
+    func drop(_ id: UUID, relativeTo target: Todo, below: Bool) -> Bool {
         let siblings = snapshot.items.filter {
             $0.parent == target.parent && $0.completedSection == target.completedSection
         }
         guard let from = siblings.firstIndex(where: { $0.id == id }),
-              let to = siblings.firstIndex(where: { $0.id == target.id }) else { return }
-        move(IndexSet(integer: from), to: to + (below ? 1 : 0), in: siblings)
+              let to = siblings.firstIndex(where: { $0.id == target.id }) else { return false }
+        return move(IndexSet(integer: from), to: to + (below ? 1 : 0), in: siblings)
     }
 
-    func move(_ source: IndexSet, to destination: Int, in section: [Todo]) {
-        guard source.count == 1, let from = source.first, section.indices.contains(from) else { return }
+    @discardableResult
+    func move(_ source: IndexSet, to destination: Int, in section: [Todo]) -> Bool {
+        guard source.count == 1, let from = source.first, section.indices.contains(from) else { return false }
         // SwiftUI reports an insertion gap in the original list. Rust takes a final slot.
         let to = destination > from ? destination - 1 : destination
-        guard from != to, section.indices.contains(to) else { return }
+        guard from != to, section.indices.contains(to) else { return false }
         // The list is flattened for display. Only cross slots belonging to siblings.
         let step = from < to ? -1 : 1
         let item = section[from]
         guard let slot = stride(from: to, to: from, by: step).first(where: {
             section[$0].parent == item.parent
-        }) else { return }
-        perform(.move(id: item.id, to: section[slot].id))
+        }) else { return false }
+        return perform(.move(id: item.id, to: section[slot].id))
     }
 }

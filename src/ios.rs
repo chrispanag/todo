@@ -55,6 +55,7 @@ enum Action {
         offset: isize,
     },
     ToggleCompleted {},
+    PreviewOther {},
     SwitchView {
         view: TodoView,
     },
@@ -256,6 +257,10 @@ impl Session {
                 }
             }
             Action::ToggleCompleted {} => self.list.toggle_completed(),
+            Action::PreviewOther {} => {
+                let preview = self.store.preview_other(&self.other_list)?;
+                return Self::snapshot(&preview, self.store.view().other(), "", None, now);
+            }
             Action::SwitchView { view } => {
                 reveal = self
                     .store
@@ -333,32 +338,42 @@ impl Session {
             }
         }
         self.last_minute = minute;
-        let rows = self.list.outline();
+        Self::snapshot(&self.list, self.store.view(), &query, reveal, now)
+    }
+
+    fn snapshot(
+        list: &List,
+        view: TodoView,
+        query: &str,
+        reveal: Option<Uuid>,
+        now: NaiveDateTime,
+    ) -> Result<String> {
+        let rows = list.outline();
         let mut items = Vec::new();
         if query.trim().is_empty() {
             items = rows
                 .into_iter()
-                .map(|row| Row::new(&self.list, row, now))
+                .map(|row| Row::new(list, row, now))
                 .collect();
         } else {
             let mut by_index: std::collections::HashMap<_, _> =
                 rows.into_iter().map(|r| (r.index, r)).collect();
-            for hit in SearchResults::new(&self.list, &query, None).hits {
+            for hit in SearchResults::new(list, query, None).hits {
                 let Some(row) = by_index.remove(&hit.index) else {
                     continue;
                 };
-                let mut item = Row::new(&self.list, row, now);
+                let mut item = Row::new(list, row, now);
                 item.title_match = hit.title.map(|r| Snippet::new(item.title, r));
                 item.description_match = hit.description.map(|r| Snippet::new(item.description, r));
                 items.push(item);
             }
         }
         Ok(serde_json::to_string(&Snapshot {
-            view: self.store.view(),
+            view,
             items,
-            can_undo: !self.list.history.is_empty(),
-            selected: self.list.selected_id(),
-            completed_expanded: self.list.completed_expanded,
+            can_undo: !list.history.is_empty(),
+            selected: list.selected_id(),
+            completed_expanded: list.completed_expanded,
             reveal,
         })?)
     }

@@ -1,10 +1,31 @@
 import SwiftUI
 
+// Both the full editor and the phone's deadline sheet round-trip the store's
+// canonical local date. An all-day date should offer a useful time when enabled.
+enum DeadlinePicker {
+    static func formatter(timed: Bool) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = timed ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd"
+        return formatter
+    }
+
+    static func initialDate(_ input: String?, timed: Bool) -> Date {
+        let date = input.flatMap { formatter(timed: timed).date(from: $0) } ?? .now
+        guard !timed else { return date }
+        let calendar = Calendar.current
+        let hour = calendar.isDateInToday(date) ? calendar.component(.hour, from: .now) + 1 : 9
+        return calendar.date(bySettingHour: min(hour, 23), minute: hour == 24 ? 59 : 0,
+                             second: 0, of: date) ?? date
+    }
+}
+
 struct TodoEditor: View {
     let store: TodoStore
     @State var draft: Draft
     let focusDeadline: Bool
-    let onFinish: () -> Void
+    let onFinish: (Bool) -> Void
     let onSwitch: () -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
@@ -242,43 +263,27 @@ struct TodoEditor: View {
         guard showPicker else { return }
         let input = draft.resolved
         timed = input?.contains(" ") == true
-        date = input.flatMap { formatter.date(from: $0) } ?? .now
-        if !timed {
-            // Turning on time for an all-day todo should not default to midnight
-            // or the minute that just started.
-            let calendar = Calendar.current
-            let hour = calendar.isDateInToday(date) ? calendar.component(.hour, from: .now) + 1 : 9
-            date = calendar.date(bySettingHour: min(hour, 23), minute: hour == 24 ? 59 : 0,
-                                 second: 0, of: date) ?? date
-        }
+        date = DeadlinePicker.initialDate(input, timed: timed)
         applyPicker()
     }
 
-    private var formatter: DateFormatter {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = .current
-        formatter.dateFormat = timed ? "yyyy-MM-dd HH:mm" : "yyyy-MM-dd"
-        return formatter
-    }
-
     private func applyPicker() {
-        if showPicker { setDeadline(formatter.string(from: date)) }
+        if showPicker { setDeadline(DeadlinePicker.formatter(timed: timed).string(from: date)) }
     }
 
     private func cancel() {
-        if !finished && store.discard(editing: draft.original != nil) { finish() }
+        if !finished && store.discard(editing: draft.original != nil) { finish(saved: false) }
     }
 
-    private func finish() {
+    private func finish(saved: Bool) {
         finished = true
         store.saveError = nil
-        onFinish()
+        onFinish(saved)
         dismiss()
     }
 
     private func save() {
         guard valid, store.perform(.save(draft: draft, asNew: conflict)) else { return }
-        finish()
+        finish(saved: true)
     }
 }

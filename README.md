@@ -4,7 +4,9 @@ Todos uses the same Rust code for SQLite storage, undo, search and deadlines on 
 
 ## Personal and Work
 
-Choose **Personal** or **Work** at the top of the window, or press **⌘1** or **⌘2**. Existing todos stay in Personal and Work starts empty. Todos reopens the last view you used.
+Choose **Personal** or **Work** at the bottom of the iPhone screen or at the top on Mac and iPad. You can also press **⌘1** or **⌘2**. Existing todos stay in Personal and Work starts empty. Todos reopens the last view you used.
+
+On iPhone, swipe **left for Work** or **right for Personal** across the bottom bar, heading, or empty space in the list. When todos fill the screen, start at the screen edge. Drag to preview the other list and slide back before lifting to cancel. A quick flick or a drag past halfway switches lists. Swiping directly on a todo still opens its actions.
 
 New todos, search results, completed items, counts and undo history belong to the selected view. Switching closes search. Turn on Reduce Motion in system settings to switch instantly.
 
@@ -33,17 +35,25 @@ To nest an existing todo, drag its title onto the highlighted row of another tod
 
 Subtasks appear indented, with their own notes, deadlines and checkboxes. A parent shows how many of its direct subtasks are complete. The open and completed counts refer to top-level todos. Completing a parent puts the whole group under **Completed** and keeps each subtask's checkbox as it was.
 
+On iPhone, the first unfinished step in your saved order appears under each open parent. Check it off to see the next step. Any other steps due today or overdue stay visible with their parents. Tap the progress count to expand or collapse a group. **… → Show all subtasks** opens the full outline and **… → Show next steps** restores the compact view. Finishing the last step leaves the parent open until you check it off.
+
 Reordering moves a todo among others with the same parent. Moving a todo to the other list takes its subtasks along. Deleting a todo moves its direct subtasks up one level.
 
 ## iPhone and iPad
 
-Tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry. **Details** keeps your title and lets you add a description, subtasks and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
+On iPhone, tap **+** and type a title. Tap **Today** or **Tomorrow** to set a deadline, then **Add** to save and close. Press **Return** to save and keep adding. Tap the down arrow or switch lists to minimize a draft. Tap its preview above the bar to resume. **Cancel** discards it.
+
+On iPad, tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry.
+
+**Details** keeps your title and lets you add a description, subtasks and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
 
 Tap a circle to complete or reopen a todo. Tap the title to edit it, or swipe left for **Deadline** and **Delete**. The calendar in Quick Add opens Details at the deadline field. To leave a draft in its list while you work on the other one, scroll to the bottom of Details and tap **Switch to Work** or **Switch to Personal**.
 
-Tap **Completed** to reveal finished todos. Search highlights matches in titles and notes, including completed items even when collapsed. Tap a result to see it in the list with its parent and subtasks, or swipe left and choose **Edit**. Cancel returns to your previous selection.
+On iPhone, tap a deadline right in the list to reschedule or remove it. Tap the due count below the list name to show only items due today or overdue and their parents. Tap **Due by today** to return to the full list. The filter keeps your manual order.
 
-Use the up/down arrows to show drag handles for reordering within each section. The curved arrow undoes saved changes until the app quits. With an external keyboard, use the [list shortcuts](#mac-keyboard-shortcuts) below. In search, use **↑** and **↓** to select a result and **Return** to show it in the list.
+Tap **Completed** to reveal finished todos. Search highlights matches in titles and notes, including completed items and hidden subtasks. Tap a result to see it in the list with its parent and subtasks, or swipe left and choose **Edit**. Cancel returns to your previous selection.
+
+On iPhone, choose **… → Reorder todos** to see all steps and drag handles. **Undo** appears briefly after a change and remains available under **…** until you quit. On iPad, use the up/down arrows for reordering and the curved arrow for Undo. With an external keyboard, use the [list shortcuts](#mac-keyboard-shortcuts) below. In search, use **↑** and **↓** to select a result and **Return** to show it in the list.
 
 ### Export and Shortcuts
 
@@ -53,7 +63,7 @@ In Apple's Shortcuts app, choose **Todos** and add **Add Todo** or **Export Todo
 
 ### Build for iOS
 
-Use an Apple silicon Mac, Xcode 16 or newer with an iOS simulator runtime, and a recent stable Rust toolchain installed with rustup. The deployment target is iOS/iPadOS 17. From the repository root, run
+Use an Apple silicon Mac, Xcode 16 or newer with an iOS simulator runtime, and a recent stable Rust toolchain installed with rustup. The deployment target is iOS/iPadOS 17. The iPhone bottom bar uses native Liquid Glass when built with Xcode 26 or newer and run on iOS 26 or newer. Earlier versions use system material. From the repository root, run
 
 ```sh
 rustup target add aarch64-apple-ios-sim aarch64-apple-ios

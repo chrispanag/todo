@@ -18,7 +18,21 @@ private extension Array where Element == Todo {
 // Run on the Mac against the same Swift, C header and Rust library as the app.
 @main
 struct StoreTests {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
+        for view in TodoView.allCases {
+            let sign: CGFloat = view == .personal ? -1 : 1
+            func drag(_ distance: CGFloat) -> ListDrag {
+                ListDrag(from: view, translation: sign * distance, width: 400)
+            }
+            precondition(drag(-50).progress == 0 && drag(500).progress == 1)
+            precondition(drag(220).progress == 0.55 && drag(220).shouldSwitch(velocity: 0, vertical: 20))
+            precondition(!drag(220).shouldSwitch(velocity: -sign * 600, vertical: 0))
+            precondition(drag(80).progress == 0.2 && !drag(80).shouldSwitch(velocity: 0, vertical: 0))
+            precondition(drag(80).shouldSwitch(velocity: sign * 600, vertical: 0))
+            precondition(!drag(20).shouldSwitch(velocity: sign * 600, vertical: 0))
+            precondition(!drag(220).shouldSwitch(velocity: sign * 600, vertical: 160))
+        }
+
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
 
@@ -105,17 +119,26 @@ struct StoreTests {
         precondition(store.perform(.switchView(view: .personal)))
         precondition(store.snapshot.items.matches([personal]))
 
+        precondition(store.otherSnapshot == nil)
+        store.prepareOther()
+        precondition(store.otherSnapshot?.view == .work && store.otherSnapshot?.items.isEmpty == true)
         precondition(store.perform(.toggle(id: personal.id)))
         let completed = store.snapshot.items[0]
         store.query = "milk"
         precondition(!store.perform(.transfer(id: personal.id, to: .personal)))
         precondition(store.perform(.transfer(id: personal.id, to: .work)))
         precondition(store.snapshot.items.isEmpty && store.snapshot.view == .personal)
+        let preview = store.otherSnapshot!
+        precondition(preview.view == .work && preview.items.matches([completed]) && preview.completedExpanded)
+        precondition(store.query == "milk" && store.snapshot.items.isEmpty && store.snapshot.canUndo)
+        precondition(TodoStore(folder: folder).snapshot.view == .personal)
         precondition(store.perform(.switchView(view: .work)))
+        precondition(store.otherSnapshot?.view == .personal && store.otherSnapshot?.items.isEmpty == true)
         precondition(store.snapshot.items.matches([completed]) && !store.snapshot.canUndo)
         precondition(store.snapshot.reveal == completed.id)
         precondition(store.perform(.switchView(view: .personal)))
         precondition(store.perform(.undo) && store.snapshot.items.matches([completed]))
+        precondition(store.otherSnapshot?.view == .work && store.otherSnapshot?.items.isEmpty == true)
         precondition(store.perform(.undo) && store.snapshot.items.matches([personal]))
         precondition(store.perform(.switchView(view: .work)) && store.snapshot.items.isEmpty)
 
@@ -162,8 +185,82 @@ struct StoreTests {
         let blocked = TodoStore(folder: folder.appending(path: "todos.sqlite3"))
         precondition(blocked.loadError != nil)
         try checkNavigation(in: folder.appending(path: "navigation"))
+        try checkPhoneOutline(in: folder.appending(path: "phone"))
         try checkCommands(in: folder.appending(path: "commands"))
+        try await checkSwipeSwitch(in: folder.appending(path: "swipe"))
         print("Todos Swift/Rust integration tests passed")
+    }
+
+    @MainActor private static func checkSwipeSwitch(in folder: URL) async throws {
+        let store = TodoStore(folder: folder)
+        precondition(store.perform(.save(draft: Draft(title: "Coffee"))))
+        store.prepareOther()
+        // A Shortcuts write can happen between preparing the page and landing.
+        try TodoCommands(folder: folder).add("Call", to: .work)
+        let pending = store.beginSwipeSwitch()!
+        precondition(store.beginSwipeSwitch() == nil && !store.perform(.poll))
+        let apply = await pending.value
+        precondition(store.snapshot.view == .personal && store.otherSnapshot?.items.isEmpty == true)
+        precondition(apply())
+        precondition(store.snapshot.view == .work && store.snapshot.items.map(\.title) == ["Call"])
+        precondition(store.otherSnapshot?.items.map(\.title) == ["Coffee"])
+        precondition(TodoStore(folder: folder).snapshot.view == .work)
+
+        let back = await store.beginSwipeSwitch()!.value
+        precondition(back() && store.snapshot.view == .personal)
+        precondition(store.perform(.undo) && store.snapshot.items.isEmpty)
+        precondition(store.otherSnapshot?.items.map(\.title) == ["Call"])
+    }
+
+    @MainActor private static func checkPhoneOutline(in folder: URL) throws {
+        let store = TodoStore(folder: folder)
+        var trip = Draft(title: "Trip")
+        trip.subtasks = ["Pack", "Travel", "Check in"].map { Draft.Child(value: Subtask(title: $0)) }
+        precondition(store.perform(.save(draft: trip)))
+        let original = store.snapshot.items
+        let group = original[0], pack = original[1], travel = original[2], checkIn = original[3]
+        var outline = PhoneOutline()
+        func visible() -> [String] { outline.project(store.snapshot.items).rows.map(\.title) }
+        precondition(visible() == ["Trip", "Pack"])
+        precondition(store.perform(.toggle(id: pack.id)))
+        precondition(visible() == ["Trip", "Travel"])
+        outline.toggle(group.id)
+        precondition(visible() == ["Trip", "Pack", "Travel", "Check in"])
+        outline.toggle(group.id)
+        precondition(store.perform(.undo) && visible() == ["Trip", "Pack"])
+
+        var due = Draft(title: "Board")
+        due.deadline = "today"
+        precondition(store.perform(.save(draft: due)))
+        let board = store.snapshot.items.last!
+        precondition(store.perform(.nest(id: board.id, parent: travel.id)))
+        var late = Draft(original: checkIn)
+        late.deadline = "2020-01-01"
+        precondition(store.perform(.save(draft: late)))
+        precondition(visible() == ["Trip", "Pack", "Travel", "Board", "Check in"])
+        outline.dueOnly = true
+        let projection = outline.project(store.snapshot.items)
+        precondition(projection.dueCount == 2 && projection.hasOverdue)
+        precondition(visible() == ["Trip", "Travel", "Board", "Check in"])
+        precondition(store.perform(.toggle(id: group.id)) && visible().isEmpty)
+        precondition(store.perform(.undo) && store.perform(.toggle(id: board.id)))
+        precondition(visible() == ["Trip", "Check in"])
+        outline.reveal(board.id, in: store.snapshot.items)
+        precondition(!outline.dueOnly && outline.expanded(group.id) && outline.expanded(travel.id))
+        precondition(visible() == ["Trip", "Pack", "Travel", "Board", "Check in"])
+        outline.toggleAll()
+        outline.toggleAll()
+        precondition(visible() == ["Trip", "Pack", "Check in"])
+
+        var quick = Draft(title: "Taxi", quick: true)
+        quick.deadline = "tomorrow"
+        quick.resolved = try store.preview(quick.deadline)?.input
+        precondition(store.protect(quick))
+        let restored = TodoStore(folder: folder)
+        let recovered = restored.drafts().first!
+        precondition(recovered.quick && recovered.resolved == quick.resolved)
+        precondition(restored.perform(.save(draft: recovered)))
+        precondition(restored.snapshot.items.last?.deadline?.input == quick.resolved)
     }
 
     @MainActor private static func checkNavigation(in folder: URL) throws {
@@ -205,6 +302,7 @@ struct StoreTests {
         let commands = TodoCommands(folder: folder)
         let store = TodoStore(folder: folder)
         precondition(store.perform(.switchView(view: .work)))
+        store.prepareOther()
         precondition(store.protect(Draft(title: "Unfinished", quick: true)))
         try commands.add("  Weekend  ", to: .personal)
         try commands.add("Project", to: .work)
@@ -216,6 +314,7 @@ struct StoreTests {
         let same = try commands.export(.work)
         precondition(export == same)
         precondition(store.perform(.poll) && store.snapshot.items.map(\.title) == ["Project"])
+        precondition(store.otherSnapshot?.items.map(\.title) == ["Weekend"])
         precondition(!store.snapshot.canUndo && store.snapshot.view == .work)
         precondition(store.drafts().first?.title == "Unfinished")
         let personal = try commands.export(.personal)

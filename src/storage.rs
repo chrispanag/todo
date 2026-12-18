@@ -180,6 +180,18 @@ impl Store {
         Ok(())
     }
 
+    /// Preview a swipe without writing the preference, consuming a transfer,
+    /// advancing the polling cursor, or touching either list's undo history.
+    #[cfg(any(feature = "ios", test))]
+    pub(crate) fn preview_other(&self, other: &List) -> Result<List> {
+        let mut preview = List::new(self.read_view(self.view.other())?);
+        preview.completed_expanded = other.completed_expanded;
+        if let Some(id) = self.last_transfer.or_else(|| other.selected_id()) {
+            preview.select_result(id);
+        }
+        Ok(preview)
+    }
+
     /// Refresh the destination before exposing it. A failed read or preference
     /// write leaves the current list, undo history and polling cursor intact.
     /// Return the last arrival to reveal on the first visit after a transfer.

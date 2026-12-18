@@ -2,6 +2,13 @@ import XCTest
 
 @MainActor
 final class TodosUITests: XCTestCase {
+    private var phone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
+    private func undo(_ app: XCUIApplication) {
+        if phone && !app.buttons["Undo"].exists { app.buttons["More options"].tap() }
+        app.buttons["Undo"].tap()
+    }
+
     private func launch() -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -45,8 +52,14 @@ final class TodosUITests: XCTestCase {
         XCTAssertEqual(subtask.value as? String, "Book hotel")
         app.buttons["Tomorrow"].tap()
         app.buttons["Save"].tap()
+        if phone {
+            let steps = app.buttons["Show all steps for Trip"]
+            XCTAssertTrue(steps.waitForExistence(timeout: 4))
+            steps.tap()
+        }
         XCTAssertTrue(app.buttons["Complete Book hotel"].waitForExistence(timeout: 4))
         app.buttons["Personal"].tap()
+        if phone { app.buttons["Resume draft"].tap() }
         XCTAssertTrue(title.waitForExistence(timeout: 3))
         XCTAssertEqual(title.value as? String, "Buy coffee")
         app.buttons["Cancel"].tap()
@@ -96,7 +109,13 @@ final class TodosUITests: XCTestCase {
         app.buttons["New todo"].tap()
         title.typeText("Book train tickets\n")
         title.typeText("Buy coffee")
-        XCTAssertEqual(work.frame.midY, switcherY, accuracy: 1)
+        if phone {
+            XCTAssertGreaterThan(switcherY, app.frame.midY)
+            XCTAssertGreaterThan(work.frame.midY, title.frame.maxY)
+            XCTAssertTrue(work.isHittable)
+        } else {
+            XCTAssertEqual(work.frame.midY, switcherY, accuracy: 1)
+        }
         work.tap()
         XCTAssertTrue(work.isSelected)
         XCTAssertTrue(app.staticTexts["No todos yet"].waitForExistence(timeout: 3))
@@ -111,9 +130,11 @@ final class TodosUITests: XCTestCase {
         app.buttons["Search todos"].tap()
         app.textFields["Search todos"].typeText("train")
         XCTAssertFalse(app.buttons["Complete Book train tickets"].exists)
-        XCTAssertEqual(work.frame.midY, switcherY, accuracy: 1)
+        if phone { XCTAssertTrue(work.isHittable) }
+        else { XCTAssertEqual(work.frame.midY, switcherY, accuracy: 1) }
         personal.tap()
         XCTAssertFalse(app.textFields["Search todos"].exists)
+        if phone { app.buttons["Resume draft"].tap() }
         XCTAssertTrue(title.waitForExistence(timeout: 3))
         XCTAssertEqual(title.value as? String, "Buy coffee")
         app.buttons["Add & close"].tap()
@@ -129,6 +150,83 @@ final class TodosUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Complete Send the proposal"].waitForExistence(timeout: 5))
         XCTAssertTrue(work.isSelected)
         XCTAssertFalse(app.buttons["Complete Book train tickets"].exists)
+    }
+
+    func testPhoneSwipeBetweenLists() throws {
+        try XCTSkipUnless(phone)
+        let app = launch()
+        let personal = app.buttons["Personal"]
+        let work = app.buttons["Work"]
+        func swipe(_ from: CGFloat, _ to: CGFloat, at y: CGFloat, endY: CGFloat? = nil, hold: TimeInterval = 0) {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: from, dy: y))
+            let end = app.coordinate(withNormalizedOffset: CGVector(dx: to, dy: endY ?? y))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: hold)
+        }
+
+        // A short drag or a mostly vertical scroll shouldn't navigate.
+        swipe(0.55, 0.49, at: 0.5)
+        XCTAssertTrue(personal.isSelected)
+        swipe(0.75, 0.45, at: 0.7, endY: 0.25)
+        XCTAssertTrue(personal.isSelected)
+
+        // Empty list, no wraparound, and the header.
+        swipe(0.75, 0.25, at: 0.5)
+        XCTAssertTrue(work.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        swipe(0.75, 0.25, at: 0.5)
+        XCTAssertTrue(work.isSelected)
+        swipe(0.18, 0.74, at: app.buttons["Search todos"].frame.midY / app.frame.height)
+        XCTAssertTrue(personal.wait(for: \.isSelected, toEqual: true, timeout: 2))
+
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        title.typeText("Book train tickets\n")
+        title.typeText("Call Eleni")
+        // Release a partial drag at rest. The composer must stay open in place.
+        swipe(0.7, 0.4, at: work.frame.midY / app.frame.height, hold: 0.5)
+        XCTAssertTrue(personal.isSelected)
+        XCTAssertEqual(title.value as? String, "Call Eleni")
+        swipe(0.70, 0.22, at: work.frame.midY / app.frame.height)
+        XCTAssertTrue(work.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        XCTAssertFalse(title.exists)
+        swipe(0.15, 0.68, at: personal.frame.midY / app.frame.height)
+        XCTAssertTrue(personal.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        XCTAssertTrue(app.buttons["Resume draft"].waitForExistence(timeout: 3))
+
+        // Starting at the edge beside a real row must never move or delete it.
+        let row = app.buttons["Book train tickets"]
+        let y = row.frame.midY / app.frame.height
+        swipe(0.97, 0.25, at: y)
+        XCTAssertTrue(work.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        XCTAssertTrue(app.staticTexts["No todos yet"].waitForExistence(timeout: 3))
+        app.buttons["New todo"].tap()
+        title.typeText("Send proposal")
+        app.buttons["Add & close"].tap()
+        swipe(0.03, 0.75, at: y)
+        XCTAssertTrue(personal.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        XCTAssertTrue(row.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Send proposal"].exists)
+        swipe(0.7, 0.28, at: 0.6)
+        XCTAssertTrue(work.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        XCTAssertTrue(app.buttons["Send proposal"].waitForExistence(timeout: 3))
+        // The preloaded Personal page must stay out of the accessibility tree.
+        XCTAssertFalse(row.exists)
+        XCTAssertEqual(app.buttons.matching(identifier: "Search todos").count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: "More options").count, 1)
+
+        // The list revealed by the swipe must accept the next tap itself.
+        app.buttons["Complete Send proposal"].tap()
+        XCTAssertTrue(app.buttons["Completed · 1"].waitForExistence(timeout: 3))
+        swipe(0.15, 0.74, at: app.buttons["Search todos"].frame.midY / app.frame.height)
+        XCTAssertTrue(personal.wait(for: \.isSelected, toEqual: true, timeout: 2))
+        XCTAssertTrue(app.buttons["Complete Book train tickets"].isHittable)
+        XCTAssertFalse(app.buttons["Completed · 1"].exists)
+        // A cancelled drag must leave the saved preference alone too.
+        swipe(0.7, 0.4, at: work.frame.midY / app.frame.height, hold: 0.5)
+        XCTAssertTrue(personal.isSelected)
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(personal.isSelected)
     }
 
     func testDragAndSwipeBetweenViews() {
@@ -244,7 +342,7 @@ final class TodosUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Reopen Buy coffee"].waitForExistence(timeout: 3))
         XCTAssertFalse(app.buttons["Complete Book train tickets"].exists)
         app.buttons["Cancel"].tap()
-        app.buttons["Undo"].tap()
+        undo(app)
         XCTAssertTrue(app.buttons["Complete Buy coffee"].waitForExistence(timeout: 3))
         app.terminate()
         app.launch()
@@ -324,13 +422,27 @@ final class TodosUITests: XCTestCase {
         let child = app.buttons["Complete Book hotel"]
         let source = app.buttons["Pack bags"]
         XCTAssertTrue(child.waitForExistence(timeout: 4))
+        if phone {
+            XCTAssertFalse(app.buttons["Complete Collect keys"].exists)
+            child.tap()
+            XCTAssertTrue(app.buttons["Complete Collect keys"].waitForExistence(timeout: 3))
+            XCTAssertFalse(app.buttons["Reopen Book hotel"].exists)
+            app.buttons["Show all steps for Trip"].tap()
+        } else {
+            child.tap()
+        }
         XCTAssertTrue(app.buttons["Complete Collect keys"].exists)
-        XCTAssertGreaterThan(child.frame.minX, app.buttons["Complete Trip"].frame.minX)
-        child.tap()
         XCTAssertTrue(app.buttons["Reopen Book hotel"].waitForExistence(timeout: 3))
+        XCTAssertGreaterThan(app.buttons["Reopen Book hotel"].frame.minX, app.buttons["Complete Trip"].frame.minX)
         let target = app.buttons["Collect keys"]
         source.press(forDuration: 0.8, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.5)
-        XCTAssertTrue(target.waitForNonExistence(timeout: 4))
+        if phone {
+            // Progress is a separate button on iPhone. The title stays tappable.
+            XCTAssertTrue(app.buttons["Collapse Collect keys"].waitForExistence(timeout: 4))
+            XCTAssertTrue(target.exists)
+        } else {
+            XCTAssertTrue(target.waitForNonExistence(timeout: 4))
+        }
         XCTAssertGreaterThan(app.buttons["Complete Pack bags"].frame.minX,
                              app.buttons["Complete Collect keys"].frame.minX)
         capture("Subtasks", app)
@@ -338,6 +450,7 @@ final class TodosUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Pack bags"].waitForExistence(timeout: 3))
         app.terminate()
         app.launch()
+        if phone { app.buttons["Show all steps for Trip"].tap() }
         XCTAssertTrue(app.buttons["Reopen Book hotel"].waitForExistence(timeout: 5))
         XCTAssertLessThan(source.frame.minX, target.frame.minX)
     }
@@ -348,6 +461,7 @@ final class TodosUITests: XCTestCase {
         app.textFields["Todo title"].typeText("Coffee\n")
         app.textFields["Todo title"].typeText("Bread")
         app.buttons["Add & close"].tap()
+        if phone { app.buttons["More options"].tap() }
         app.buttons["Reorder todos"].tap()
         let first = app.cells.element(boundBy: 0)
         let second = app.cells.element(boundBy: 1)
@@ -466,6 +580,80 @@ final class TodosUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 30))
         app.buttons["Cancel"].tap()
         XCTAssertTrue(app.buttons["New todo"].waitForExistence(timeout: 4))
+    }
+
+    func testPhoneDraftAndDueFilter() throws {
+        try XCTSkipUnless(phone)
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let field = app.textFields["Todo title"]
+        field.typeText("Call Eleni\n")
+        field.typeText("Ferry tickets")
+        app.buttons["Today"].tap()
+        app.buttons["Minimize draft"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 3))
+        app.buttons["Resume draft"].tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 3))
+        XCTAssertEqual(field.value as? String, "Ferry tickets")
+        XCTAssertTrue(app.buttons["Today"].isSelected)
+        app.buttons["Add & close"].tap()
+        app.buttons["1 due today"].tap()
+        XCTAssertTrue(app.buttons["Complete Call Eleni"].waitForNonExistence(timeout: 3))
+        app.buttons["Change deadline for Ferry tickets"].tap()
+        XCTAssertTrue(app.navigationBars["Deadline"].waitForExistence(timeout: 3))
+        capture("Reschedule", app)
+        app.buttons["Tomorrow"].tap()
+        XCTAssertTrue(app.buttons["Show all todos"].waitForExistence(timeout: 3))
+        app.buttons["Show all todos"].tap()
+        XCTAssertTrue(app.buttons["Complete Call Eleni"].exists)
+        undo(app)
+        XCTAssertTrue(app.buttons["1 due today"].waitForExistence(timeout: 3))
+    }
+
+    func testPhoneSearchRevealsHiddenStep() throws {
+        try XCTSkipUnless(phone)
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        title.typeText("Pick up the film rolls")
+        app.buttons["Today"].tap()
+        title.typeText("\n")
+        title.typeText("Weekend in Hydra")
+        app.buttons["Details"].tap()
+        let child = app.textFields["Add a subtask"]
+        child.tap()
+        child.typeText("Book a room\n")
+        child.typeText("Download ferry tickets\n")
+        child.typeText("Pack a beach bag")
+        app.buttons["Save"].tap()
+        app.buttons["Complete Book a room"].tap()
+        XCTAssertTrue(app.buttons["Complete Download ferry tickets"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["Complete Pack a beach bag"].exists)
+        app.buttons["New todo"].tap()
+        title.typeText("Call Eleni\n")
+        title.typeText("Return library books")
+        app.buttons["Tomorrow"].tap()
+        app.buttons["Add & close"].tap()
+        app.buttons["Search todos"].tap()
+        app.textFields["Search todos"].typeText("beach")
+        app.buttons["Pack a beach bag"].tap()
+        XCTAssertTrue(app.buttons["Collapse Weekend in Hydra"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Complete Pack a beach bag"].exists)
+        app.buttons["Collapse Weekend in Hydra"].tap()
+        XCTAssertFalse(app.buttons["Complete Pack a beach bag"].exists)
+        capture("Next step", app)
+        XCTAssertTrue(app.buttons["1 due today"].exists)
+        app.buttons["Show all steps for Weekend in Hydra"].tap()
+        app.buttons["Pack a beach bag"].tap()
+        app.buttons["Today"].tap()
+        app.buttons["Save"].tap()
+        app.buttons["Collapse Weekend in Hydra"].tap()
+        XCTAssertTrue(app.buttons["Complete Pack a beach bag"].exists)
+        app.buttons["2 due today"].tap()
+        XCTAssertTrue(app.buttons["Complete Weekend in Hydra"].exists)
+        XCTAssertTrue(app.buttons["Complete Pack a beach bag"].exists)
+        XCTAssertFalse(app.buttons["Complete Download ferry tickets"].exists)
+        XCTAssertFalse(app.buttons["Complete Return library books"].exists)
     }
 
     func testSwitchWhileEditingDeadline() {
