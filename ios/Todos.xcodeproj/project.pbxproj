@@ -1,12 +1,13 @@
 // !$*UTF8*$!
 {
 	archiveVersion = 1;
-	classes = {};
+	classes = {
+	};
 	objectVersion = 77;
 	objects = {
 
 /* Begin PBXContainerItemProxy section */
-		AD0000000000000000000001 = {
+		AD0000000000000000000001 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = AA0000000000000000000001 /* Project object */;
 			proxyType = 1;
@@ -16,20 +17,40 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		AB0000000000000000000002 /* Todos.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Todos.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		AC0000000000000000000002 /* TodosUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = TodosUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		AA0000000000000000000004 /* build-rust.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "build-rust.sh"; sourceTree = "<group>"; };
 		AA0000000000000000000005 /* App.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = App.xcconfig; sourceTree = "<group>"; };
+		AB0000000000000000000002 /* Todos.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Todos.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AC0000000000000000000002 /* TodosUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = TodosUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
-		AB0000000000000000000003 /* Todos */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Todos; sourceTree = "<group>"; };
-		AC0000000000000000000003 /* TodosUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = TodosUITests; sourceTree = "<group>"; };
+		AB0000000000000000000003 /* Todos */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Todos;
+			sourceTree = "<group>";
+		};
+		AC0000000000000000000003 /* TodosUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TodosUITests;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		AB0000000000000000000004 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; files = (); };
-		AC0000000000000000000004 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; files = (); };
+		AB0000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AC0000000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -58,15 +79,20 @@
 /* Begin PBXNativeTarget section */
 		AB0000000000000000000001 /* Todos */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = AB0000000000000000000007;
+			buildConfigurationList = AB0000000000000000000007 /* Build configuration list for PBXNativeTarget "Todos" */;
 			buildPhases = (
 				AB000000000000000000000A /* Build Rust library */,
 				AB0000000000000000000005 /* Sources */,
 				AB0000000000000000000004 /* Frameworks */,
 				AB0000000000000000000006 /* Resources */,
 			);
-			dependencies = ();
-			fileSystemSynchronizedGroups = (AB0000000000000000000003 /* Todos */);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				AB0000000000000000000003 /* Todos */,
+			);
 			name = Todos;
 			productName = Todos;
 			productReference = AB0000000000000000000002 /* Todos.app */;
@@ -74,13 +100,19 @@
 		};
 		AC0000000000000000000001 /* TodosUITests */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = AC0000000000000000000007;
+			buildConfigurationList = AC0000000000000000000007 /* Build configuration list for PBXNativeTarget "TodosUITests" */;
 			buildPhases = (
 				AC0000000000000000000005 /* Sources */,
 				AC0000000000000000000004 /* Frameworks */,
 			);
-			dependencies = (AD0000000000000000000002 /* Todos */);
-			fileSystemSynchronizedGroups = (AC0000000000000000000003 /* TodosUITests */);
+			buildRules = (
+			);
+			dependencies = (
+				AD0000000000000000000002 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AC0000000000000000000003 /* TodosUITests */,
+			);
 			name = TodosUITests;
 			productName = TodosUITests;
 			productReference = AC0000000000000000000002 /* TodosUITests.xctest */;
@@ -93,24 +125,40 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2730;
 				TargetAttributes = {
-					AC0000000000000000000001 = { TestTargetID = AB0000000000000000000001; };
+					AC0000000000000000000001 = {
+						TestTargetID = AB0000000000000000000001;
+					};
 				};
 			};
-			buildConfigurationList = AA0000000000000000000007;
+			buildConfigurationList = AA0000000000000000000007 /* Build configuration list for PBXProject "Todos" */;
 			developmentRegion = en;
-			knownRegions = (en, Base);
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
 			mainGroup = AA0000000000000000000002;
 			preferredProjectObjectVersion = 77;
 			productRefGroup = AA0000000000000000000003 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (AB0000000000000000000001 /* Todos */, AC0000000000000000000001 /* TodosUITests */);
+			targets = (
+				AB0000000000000000000001 /* Todos */,
+				AC0000000000000000000001 /* TodosUITests */,
+			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
-		AB0000000000000000000006 /* Resources */ = {isa = PBXResourcesBuildPhase; files = (); };
+		AB0000000000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
@@ -118,10 +166,14 @@
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
-			files = ();
-			inputPaths = ();
+			files = (
+			);
+			inputPaths = (
+			);
 			name = "Build Rust library";
-			outputPaths = ("$(BUILT_PRODUCTS_DIR)/libtodolist.a");
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libtodolist.a",
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "\"$SRCROOT/build-rust.sh\"\n";
@@ -129,15 +181,27 @@
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
-		AB0000000000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; files = (); };
-		AC0000000000000000000005 /* Sources */ = {isa = PBXSourcesBuildPhase; files = (); };
+		AB0000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AC0000000000000000000005 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
-		AD0000000000000000000002 /* Todos */ = {
+		AD0000000000000000000002 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = AB0000000000000000000001 /* Todos */;
-			targetProxy = AD0000000000000000000001;
+			targetProxy = AD0000000000000000000001 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -145,12 +209,40 @@
 		AA0000000000000000000008 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ARCHS = arm64;
 				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				SDKROOT = iphoneos;
+				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 6.0;
@@ -161,13 +253,39 @@
 		AA0000000000000000000009 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ARCHS = arm64;
 				CLANG_ENABLE_MODULES = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				SDKROOT = iphoneos;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -178,18 +296,25 @@
 		AB0000000000000000000008 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = AA0000000000000000000005 /* App.xcconfig */;
-			buildSettings = {};
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				DEVELOPMENT_TEAM = RU2VJW7UJ7;
+			};
 			name = Debug;
 		};
 		AB0000000000000000000009 /* Release */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = AA0000000000000000000005 /* App.xcconfig */;
-			buildSettings = {};
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				DEVELOPMENT_TEAM = RU2VJW7UJ7;
+			};
 			name = Release;
 		};
 		AC0000000000000000000008 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = local.todolist.TodosUITests;
 				TEST_TARGET_NAME = Todos;
 			};
@@ -198,6 +323,7 @@
 		AC0000000000000000000009 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = local.todolist.TodosUITests;
 				TEST_TARGET_NAME = Todos;
 			};
@@ -206,9 +332,33 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		AA0000000000000000000007 = {isa = XCConfigurationList; buildConfigurations = (AA0000000000000000000008, AA0000000000000000000009); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		AB0000000000000000000007 = {isa = XCConfigurationList; buildConfigurations = (AB0000000000000000000008, AB0000000000000000000009); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
-		AC0000000000000000000007 = {isa = XCConfigurationList; buildConfigurations = (AC0000000000000000000008, AC0000000000000000000009); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		AA0000000000000000000007 /* Build configuration list for PBXProject "Todos" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000000000000000000008 /* Debug */,
+				AA0000000000000000000009 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AB0000000000000000000007 /* Build configuration list for PBXNativeTarget "Todos" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AB0000000000000000000008 /* Debug */,
+				AB0000000000000000000009 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AC0000000000000000000007 /* Build configuration list for PBXNativeTarget "TodosUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC0000000000000000000008 /* Debug */,
+				AC0000000000000000000009 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 /* End XCConfigurationList section */
 	};
 	rootObject = AA0000000000000000000001 /* Project object */;

@@ -61,8 +61,9 @@ if CommandLine.arguments.dropFirst().first == "--about" {
 }
 
 if CommandLine.arguments.contains("--ios") {
-    let path = "ios/Todos/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
-    try render(1024, ios: true).write(to: URL(fileURLWithPath: path))
+    let assets = URL(fileURLWithPath: "ios/Todos/Assets.xcassets")
+    try render(1024, ios: true).write(to: assets.appendingPathComponent("AppIcon.appiconset/AppIcon.png"))
+    try render(92 * 3, ios: true).write(to: assets.appendingPathComponent("AboutIcon.imageset/AboutIcon.png"))
     exit(0)
 }
 

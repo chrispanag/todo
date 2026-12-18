@@ -15,9 +15,11 @@ private struct TodoDrag: Codable, Transferable {
 
 // SwiftUI List consumes row drop destinations. Put a drop interaction on
 // the enclosing cell so the native swipe actions and reorder handles remain available.
-private struct SubtaskDrop: UIViewRepresentable {
-    let highlight: (Bool) -> Void
-    let receive: @MainActor (UUID) -> Void
+private enum DropZone { case above, nest, below }
+
+private struct RowDrop: UIViewRepresentable {
+    let highlight: (DropZone?) -> Void
+    let receive: @MainActor (UUID, DropZone) -> Void
 
     func makeUIView(context: Context) -> Target { Target() }
 
@@ -26,7 +28,7 @@ private struct SubtaskDrop: UIViewRepresentable {
     }
 
     final class Target: UIView, UIDropInteractionDelegate {
-        var handler: SubtaskDrop?
+        var handler: RowDrop?
         private lazy var drop = UIDropInteraction(delegate: self)
 
         override func didMoveToWindow() {
@@ -48,27 +50,34 @@ private struct SubtaskDrop: UIViewRepresentable {
                 && session.hasItemsConforming(toTypeIdentifiers: [TodoDrag.contentType.identifier])
         }
 
-        func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnter session: UIDropSession) {
-            handler?.highlight(true)
+        private func zone(_ session: UIDropSession) -> DropZone {
+            guard let cell = drop.view else { return .nest }
+            let y = session.location(in: cell).y
+            let edge = min(18, cell.bounds.height * 0.25)
+            if y < edge { return .above }
+            if y > cell.bounds.height - edge { return .below }
+            return .nest
         }
 
         func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
-            UIDropProposal(operation: .move)
+            handler?.highlight(zone(session))
+            return UIDropProposal(operation: .move)
         }
 
         func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
-            handler?.highlight(false)
+            handler?.highlight(nil)
         }
 
         func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
-            handler?.highlight(false)
+            handler?.highlight(nil)
         }
 
         func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
             guard let receive = handler?.receive else { return }
+            let destination = zone(session)
             _ = session.items.first?.itemProvider.loadTransferable(type: TodoDrag.self) { result in
                 if let item = try? result.get() {
-                    Task { @MainActor in receive(item.id) }
+                    Task { @MainActor in receive(item.id, destination) }
                 }
             }
         }
@@ -80,19 +89,26 @@ struct TodosView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var completedExpanded = false
-    @State private var otherCompletedExpanded = false
+    private var completedExpanded: Bool { store.snapshot.completedExpanded }
     @State private var editMode = EditMode.inactive
     @State private var searching = false
+    @State private var searchSelection: UUID?
+    @State private var searchFocusRequest = 0
     @State private var adding = false
     @State private var title = ""
     @State private var dropTarget: TodoView?
-    @State private var subtaskTarget: UUID?
+    @State private var rowTarget: (id: UUID, zone: DropZone)?
     @State private var movedID: UUID?
     @State private var editor: Draft?
-    @FocusState private var focus: Field?
-
-    private enum Field { case title, search }
+    @State private var focusDeadline = false
+    @State private var pendingView: TodoView?
+    @State private var showingOptions = false
+    @State private var showAbout = false
+    @State private var exportDocument: TodoExport?
+    @State private var exporting = false
+    @State private var exportError: String?
+    @State private var hasBeenActive = false
+    @FocusState private var titleFocused: Bool
 
     private var animation: Animation? { reduceMotion ? nil : .snappy(duration: 0.25) }
 
@@ -105,26 +121,49 @@ struct TodosView: View {
                     Text(error)
                 } actions: {
                     Button("Try again") { store.open() }
+                        .keyboardShortcut("r")
                 }
             } else {
                 content
+                    .background { shortcuts }
                     .onChange(of: store.snapshot.view, initial: true) { _, _ in
                         let drafts = store.drafts()
                         title = drafts.first(where: { $0.quick })?.title ?? ""
                         adding = !title.isEmpty
                         editor = drafts.first(where: { !$0.quick })
-                        focus = adding && editor == nil ? .title : nil
+                        if !adding || editor != nil { titleFocused = false }
                     }
             }
         }
         .frame(maxWidth: 720)
         .sheet(item: $editor, onDismiss: {
-            if adding { focus = .title }
+            focusDeadline = false
+            if let view = pendingView {
+                pendingView = nil
+                switchView(to: view)
+            } else if adding {
+                titleFocused = true
+            }
         }) { draft in
-            TodoEditor(store: store, draft: draft) {
+            TodoEditor(store: store, draft: draft, focusDeadline: focusDeadline) {
                 if draft.original == nil { finishAdding() }
+            } onSwitch: {
+                pendingView = store.snapshot.view.other
             }
         }
+        .sheet(isPresented: $showAbout) { AboutTodos() }
+        .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json,
+                      defaultFilename: store.snapshot.view.rawValue) { result in
+            if case .failure(let error) = result { exportError = error.localizedDescription }
+        }
+        .onChange(of: exporting) { _, active in
+            if !active { exportDocument = nil }
+        }
+        .alert("Couldn’t export todos", isPresented: Binding(
+            get: { exportError != nil }, set: { if !$0 { exportError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(exportError ?? "") }
         .alert("Couldn’t save changes", isPresented: Binding(
             get: { editor == nil && store.saveError != nil },
             set: { if !$0 { store.saveError = nil } }
@@ -133,10 +172,12 @@ struct TodosView: View {
         } message: { Text(store.saveError ?? "") }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
+            store.perform(.read)
+            // Gate restored drafts on first activation without refocusing on every foreground event.
+            hasBeenActive = true
             while !Task.isCancelled {
-                store.perform(.read)
-                let seconds = 60 - Calendar.current.component(.second, from: .now)
-                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                store.perform(.poll)
             }
         }
     }
@@ -228,10 +269,11 @@ struct TodosView: View {
               !adding || store.protect(quickDraft),
               store.perform(.switchView(view: view)) else { return }
         searching = false
+        searchSelection = nil
         movedID = nil
         dropTarget = nil
         editMode = .inactive
-        swap(&completedExpanded, &otherCompletedExpanded)
+        rowTarget = nil
     }
 
     @discardableResult
@@ -268,19 +310,19 @@ struct TodosView: View {
                 .environment(\.editMode, $editMode)
                 .listStyle(.plain)
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: store.snapshot.reveal, initial: true) { _, id in
+                .onChange(of: searching ? currentHit : store.snapshot.reveal, initial: true) { _, id in
                     guard let id else { return }
-                    withAnimation(animation) {
-                        if completed.contains(where: { $0.id == id }) { completedExpanded = true }
-                        proxy.scrollTo(id)
-                    }
+                    withAnimation(animation) { proxy.scrollTo(id) }
+                }
+                .onChange(of: searching, initial: true) { _, active in
+                    if !active, let id = store.snapshot.selected { proxy.scrollTo(id) }
                 }
             }
         }
     }
 
     private func header(open: Int, completed: Int) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("My todos")
                     .font(.largeTitle.bold())
@@ -320,13 +362,21 @@ struct TodosView: View {
                 }
                 if !adding {
                     Button {
+                        searchSelection = store.snapshot.selected
                         withAnimation(animation) { searching = true }
-                        focus = .search
                     } label: {
                         Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
                     }
                     .accessibilityLabel("Search todos")
                     .keyboardShortcut("f")
+                    Button { showingOptions = true } label: {
+                        Image(systemName: "ellipsis.circle").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("More options")
+                    .popover(isPresented: $showingOptions, arrowEdge: .top) {
+                        options
+                            .presentationCompactAdaptation(.popover)
+                    }
                 }
             }
         }
@@ -337,19 +387,149 @@ struct TodosView: View {
         .padding(.bottom, 12)
     }
 
+    private var options: some View {
+        VStack(spacing: 0) {
+            option("Export \(store.snapshot.view.rawValue) as JSON", systemImage: "square.and.arrow.up") {
+                do {
+                    exportDocument = TodoExport(data: try store.export())
+                    exporting = true
+                } catch {
+                    exportError = error.localizedDescription
+                }
+            }
+            Divider()
+            option("About Todos", systemImage: "info.circle") { showAbout = true }
+        }
+        .buttonStyle(.plain)
+        .font(.body)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 6)
+        .frame(idealWidth: 268)
+    }
+
+    private func option(_ title: LocalizedStringKey, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button {
+            showingOptions = false
+            action()
+        } label: {
+            Label(title, systemImage: systemImage)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+    }
+
+    private var currentHit: UUID? {
+        if let searchSelection, store.snapshot.items.contains(where: { $0.id == searchSelection }) {
+            return searchSelection
+        }
+        return store.snapshot.items.first(where: { !$0.completedSection })?.id ?? store.snapshot.items.first?.id
+    }
+
+    private func step(_ offset: Int) {
+        if searching {
+            let items = store.snapshot.items
+            let results = items.filter { !$0.completedSection } + items.filter(\.completedSection)
+            guard let hit = currentHit, let index = results.firstIndex(where: { $0.id == hit }) else { return }
+            searchSelection = results[min(max(0, index + offset), results.count - 1)].id
+        } else {
+            store.perform(.step(offset: offset))
+        }
+    }
+
+    private func showResult(_ id: UUID) {
+        guard store.perform(.select(id: id)) else { return }
+        searching = false
+        searchSelection = nil
+    }
+
+    private func preview(_ text: String, match: Snippet?) -> Text {
+        guard searching, let match else { return Text(text) }
+        var highlight = AttributedString(match.matched)
+        highlight.foregroundColor = .iris
+        highlight.inlinePresentationIntent = .stronglyEmphasized
+        return Text(AttributedString(match.before) + highlight + AttributedString(match.after))
+    }
+
+    private func edit(_ todo: Todo?, deadline: Bool = false) {
+        if let todo {
+            guard store.perform(.select(id: todo.id)) else { return }
+            searching = false
+            searchSelection = nil
+            editor = Draft(original: todo)
+        } else {
+            let draft = Draft(title: title)
+            guard store.protect(draft) else { return }
+            // Quick Add and new Details share one recovery slot. Retire the
+            // field before presenting Details so a focus change can't write
+            // its old title over the full draft when the sheet closes.
+            titleFocused = false
+            adding = false
+            title = ""
+            editor = draft
+        }
+        focusDeadline = deadline
+    }
+
+    // Keep commands outside lazy List cells so they also work after scrolling.
+    @ViewBuilder private var shortcuts: some View {
+        if editor == nil && !showingOptions && !showAbout && !exporting && !editMode.isEditing {
+            Group {
+                if !adding {
+                    Button("Previous todo") { step(-1) }.keyboardShortcut(.upArrow, modifiers: [])
+                    Button("Next todo") { step(1) }.keyboardShortcut(.downArrow, modifiers: [])
+                }
+                if searching {
+                    Button("Find again") { searchFocusRequest += 1 }.keyboardShortcut("f")
+                    Button("Show in list") { revealHit() }.keyboardShortcut(.return, modifiers: [])
+                } else {
+                    Button("Toggle completed") { store.perform(.toggleCompleted) }
+                        .keyboardShortcut("c", modifiers: [.command, .shift])
+                    Button("Edit deadline") { edit(adding ? nil : store.snapshot.selection, deadline: true) }
+                        .keyboardShortcut("d")
+                    if !adding, store.snapshot.selected != nil {
+                        // Resolve the selection when a key is pressed. SwiftUI can
+                        // keep a registered shortcut across multiple selections.
+                        Button("Edit todo") {
+                            if let todo = store.snapshot.selection { edit(todo) }
+                        }.keyboardShortcut(.return, modifiers: [])
+                        Button("Toggle completion") {
+                            if let id = store.snapshot.selected { store.perform(.toggle(id: id)) }
+                        }.keyboardShortcut(.space, modifiers: [])
+                        Button("Delete todo") {
+                            if let id = store.snapshot.selected { store.perform(.delete(id: id)) }
+                        }.keyboardShortcut(.delete, modifiers: .command)
+                        Button("Move to other list") {
+                            if let id = store.snapshot.selected { transfer(id, to: store.snapshot.view.other) }
+                        }.keyboardShortcut("m", modifiers: [.command, .shift])
+                        Button("Move up") { store.perform(.moveSelected(offset: -1)) }
+                            .keyboardShortcut(.upArrow, modifiers: .option)
+                        Button("Move down") { store.perform(.moveSelected(offset: 1)) }
+                            .keyboardShortcut(.downArrow, modifiers: .option)
+                    }
+                }
+            }
+            .frame(width: 0, height: 0)
+            .clipped()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func revealHit() {
+        if searching, let currentHit { showResult(currentHit) }
+    }
+
     private var searchField: some View {
         HStack(spacing: 12) {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search todos", text: $store.query)
-                    .focused($focus, equals: .search)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .submitLabel(.search)
+                SearchInput(query: $store.query, focusRequest: searchFocusRequest, step: step, submit: revealHit)
+                .fixedSize(horizontal: false, vertical: true)
+                .onChange(of: store.query) { _, _ in searchSelection = nil }
                 if !store.query.isEmpty {
                     Button {
                         store.query = ""
-                        focus = .search
+                        searchFocusRequest += 1
                     } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .accessibilityLabel("Clear search")
                 }
@@ -358,8 +538,8 @@ struct TodosView: View {
             .frame(minHeight: 44)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 13))
             Button("Cancel") {
-                focus = nil
                 store.query = ""
+                searchSelection = nil
                 withAnimation(animation) { searching = false }
             }
             .keyboardShortcut(.cancelAction)
@@ -383,7 +563,8 @@ struct TodosView: View {
 
     private func todoRow(_ todo: Todo, destination: TodoView) -> some View {
         let indent = searching ? 0 : CGFloat(min(todo.depth, 5)) * 22
-        let targeted = subtaskTarget == todo.id
+        let zone = rowTarget?.id == todo.id ? rowTarget?.zone : nil
+        let selected = !editMode.isEditing && !adding && (searching ? currentHit : store.snapshot.selected) == todo.id
         return HStack(alignment: .top, spacing: 2) {
             Button {
                 withAnimation(animation) { _ = store.perform(.toggle(id: todo.id)) }
@@ -396,11 +577,11 @@ struct TodosView: View {
             }
             .accessibilityLabel(todo.done ? "Reopen \(todo.title)" : "Complete \(todo.title)")
             Button {
-                editor = Draft(original: todo)
+                if searching { showResult(todo.id) } else { edit(todo) }
             } label: {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
-                        Text(todo.title)
+                        preview(todo.title, match: todo.titleMatch)
                             .strikethrough(todo.done)
                             .foregroundStyle(todo.done ? .secondary : .primary)
                             .lineLimit(3)
@@ -414,10 +595,10 @@ struct TodosView: View {
                         }
                     }
                     if !todo.description.isEmpty {
-                        Text(todo.description)
+                        preview(todo.description, match: todo.descriptionMatch)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                            .lineLimit(searching ? nil : 2)
+                            .lineLimit(selected && !searching ? 4 : 2)
                     }
                     if let deadline = todo.deadline {
                         HStack(spacing: 5) {
@@ -433,7 +614,8 @@ struct TodosView: View {
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .accessibilityHint("Edit todo")
+            .accessibilityHint(searching ? "Show in list" : "Edit todo")
+            .accessibilityAddTraits(selected ? .isSelected : [])
             .draggable(TodoDrag(id: todo.id)) {
                 Label(todo.title, systemImage: todo.done ? "checkmark.circle.fill" : "circle")
                     .lineLimit(1)
@@ -443,28 +625,38 @@ struct TodosView: View {
         }
         .buttonStyle(.plain)
         .disabled(editMode.isEditing)
-        .background(Color.iris.opacity(targeted ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 10))
+        .background(Color.iris.opacity(zone == .nest ? 0.14 : (selected ? 0.09 : 0)), in: RoundedRectangle(cornerRadius: 10))
         .overlay {
-            if targeted {
+            if zone == .nest {
                 RoundedRectangle(cornerRadius: 10).stroke(Color.iris, lineWidth: 1.5)
+            } else if let zone {
+                Capsule().fill(Color.iris).frame(height: 3)
+                    .frame(maxHeight: .infinity, alignment: zone == .above ? .top : .bottom)
             }
         }
         .background {
             if !editMode.isEditing && !searching {
-                SubtaskDrop { hovering in
-                    if hovering { subtaskTarget = todo.id }
-                    else if subtaskTarget == todo.id { subtaskTarget = nil }
-                } receive: { id in
-                    guard id != todo.id, let source = store.snapshot.items.first(where: { $0.id == id }),
-                          source.parent != todo.id else { return }
-                    withAnimation(animation) { _ = store.perform(.nest(id: id, parent: todo.id)) }
+                RowDrop { zone in
+                    if let zone { rowTarget = (todo.id, zone) }
+                    else if rowTarget?.id == todo.id { rowTarget = nil }
+                } receive: { id, zone in
+                    guard id != todo.id, let source = store.snapshot.items.first(where: { $0.id == id }) else { return }
+                    withAnimation(animation) {
+                        if zone != .nest {
+                            store.drop(id, relativeTo: todo, below: zone == .below)
+                        } else if source.parent != todo.id {
+                            store.perform(.nest(id: id, parent: todo.id))
+                        }
+                    }
                 }
             }
         }
         .alignmentGuide(.listRowSeparatorLeading) { _ in 46 }
         .listRowInsets(EdgeInsets(top: 5, leading: 12 + indent, bottom: 5, trailing: 20))
         .swipeActions(edge: .leading) {
-            Button("Move to \(destination.rawValue)") {
+            // The row leaves this list. Let UIKit dismiss the swipe action as a
+            // row removal, while keeping the move label, tint and undo behavior.
+            Button("Move to \(destination.rawValue)", role: .destructive) {
                 transfer(todo.id, to: destination)
             }
             .tint(.iris)
@@ -473,13 +665,20 @@ struct TodosView: View {
             Button("Delete", systemImage: "trash", role: .destructive) {
                 withAnimation(animation) { _ = store.perform(.delete(id: todo.id)) }
             }
+            if searching {
+                Button("Edit", systemImage: "pencil") { edit(todo) }
+                    .tint(.iris)
+            } else {
+                Button("Deadline", systemImage: "calendar") { edit(todo, deadline: true) }
+                    .tint(.iris)
+            }
         }
     }
 
     private func completedHeader(count: Int) -> some View {
         let expanded = completedExpanded || searching
         return Button {
-            withAnimation(animation) { completedExpanded.toggle() }
+            withAnimation(animation) { _ = store.perform(.toggleCompleted) }
         } label: {
             HStack(spacing: 8) {
                 if !searching {
@@ -498,7 +697,6 @@ struct TodosView: View {
         .buttonStyle(.plain)
         .listRowSeparator(.hidden)
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-        .keyboardShortcut("c", modifiers: [.command, .shift])
     }
 
     @ViewBuilder private var emptyState: some View {
@@ -525,8 +723,9 @@ struct TodosView: View {
 
     private var newTodoButton: some View {
         Button {
-            withAnimation(animation) { adding = true }
-            focus = .title
+            // Show the field before first-time keyboard setup can stall a transition.
+            // The keyboard's safe-area animation moves the composer into place.
+            adding = true
         } label: {
             Label("New todo", systemImage: "plus")
                 .font(.headline)
@@ -546,11 +745,19 @@ struct TodosView: View {
                 TextField("Todo title", text: Binding(
                     get: { title },
                     set: { value in
+                        guard adding, editor == nil, value != title else { return }
                         title = value
                         store.protect(quickDraft)
                     }
                 ))
-                    .focused($focus, equals: .title)
+                    .focused($titleFocused)
+                    .task(id: hasBeenActive) {
+                        guard hasBeenActive else { return }
+                        // Let the new field join the window before UIKit positions the keyboard.
+                        await Task.yield()
+                        guard !Task.isCancelled, adding, editor == nil else { return }
+                        titleFocused = true
+                    }
                     .onSubmit { add(another: true) }
                 Button {
                     add(another: true)
@@ -571,11 +778,11 @@ struct TodosView: View {
                     .foregroundStyle(.secondary)
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Details", systemImage: "text.alignleft") {
-                    let draft = Draft(title: title)
-                    store.protect(draft)
-                    editor = draft
-                }
+                Button("Details", systemImage: "text.alignleft") { edit(nil) }
+                    .keyboardShortcut(.tab, modifiers: [])
+                Button("Deadline", systemImage: "calendar") { edit(nil, deadline: true) }
+                    .labelStyle(.iconOnly)
+                    .frame(minWidth: 36, minHeight: 44)
                 if !trimmedTitle.isEmpty {
                     Button("Add & close") { add(another: false) }
                         .fontWeight(.semibold)
@@ -601,7 +808,7 @@ struct TodosView: View {
         guard store.perform(.save(draft: quickDraft)) else { return }
         if another {
             title = ""
-            Task { @MainActor in focus = .title }
+            Task { @MainActor in titleFocused = true }
         } else {
             finishAdding()
         }
@@ -612,7 +819,7 @@ struct TodosView: View {
     }
 
     private func finishAdding() {
-        focus = nil
+        titleFocused = false
         title = ""
         withAnimation(animation) { adding = false }
     }

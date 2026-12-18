@@ -5,7 +5,7 @@ mod search;
 
 pub use draft::{DraftOrigin, TodoDraft};
 pub use outline::{OutlineRow, Subtask};
-pub use search::SearchResults;
+pub use search::{SearchResults, excerpt};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};

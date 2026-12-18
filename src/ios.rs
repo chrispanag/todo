@@ -1,11 +1,14 @@
 //! Swift owns one session on the main actor. Only UTF-8 strings and an opaque
 //! handle cross the ABI. See ios/Todos/Todos.h for the ownership contract.
 use crate::{
-    model::{Deadline, List, OutlineRow, SearchResults, Subtask, TodoDraft, TodoView, Urgency},
+    model::{
+        Deadline, List, OutlineRow, SearchResults, Subtask, Todo, TodoDraft, TodoView, Urgency,
+        excerpt,
+    },
     storage::Store,
 };
 use anyhow::{Context, Result};
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString, c_char},
@@ -18,6 +21,7 @@ struct Session {
     store: Store,
     list: List,
     other_list: List,
+    last_minute: Option<NaiveDateTime>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +37,24 @@ struct Request {
 #[serde(rename_all = "camelCase")]
 enum Action {
     Read {},
+    Poll {},
+    Add {
+        view: TodoView,
+        title: String,
+    },
+    Export {
+        view: TodoView,
+    },
+    Select {
+        id: Uuid,
+    },
+    Step {
+        offset: isize,
+    },
+    MoveSelected {
+        offset: isize,
+    },
+    ToggleCompleted {},
     SwitchView {
         view: TodoView,
     },
@@ -105,6 +127,29 @@ struct Row<'a> {
     description: &'a str,
     done: bool,
     deadline: Option<Due>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_match: Option<Snippet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description_match: Option<Snippet>,
+}
+
+// Split at the original UTF-8 boundaries before crossing into Swift.
+#[derive(Serialize)]
+struct Snippet {
+    before: String,
+    matched: String,
+    after: String,
+}
+
+impl Snippet {
+    fn new(text: &str, range: std::ops::Range<usize>) -> Self {
+        let (text, range) = excerpt(text, range);
+        Self {
+            before: text[..range.start].into(),
+            after: text[range.end..].into(),
+            matched: text[range].into(),
+        }
+    }
 }
 
 impl<'a> Row<'a> {
@@ -125,6 +170,8 @@ impl<'a> Row<'a> {
             description: &record.todo.description,
             done: record.todo.done,
             deadline: record.todo.deadline.map(|d| Due::new(d, now)),
+            title_match: None,
+            description_match: None,
         }
     }
 }
@@ -135,23 +182,20 @@ struct Snapshot<'a> {
     view: TodoView,
     items: Vec<Row<'a>>,
     can_undo: bool,
+    selected: Option<Uuid>,
+    completed_expanded: bool,
     reveal: Option<Uuid>,
 }
 
 impl Session {
     fn open(path: &Path) -> Result<Self> {
         let mut store = Store::open(path)?;
-        let mut list = List::new(store.load()?);
-        // Swift owns the disclosure state. Search and undo can operate on
-        // completed items even when the section is hidden on screen.
-        list.completed_expanded = true;
+        let list = List::new(store.load()?);
         Ok(Self {
             store,
             list,
-            other_list: List {
-                completed_expanded: true,
-                ..List::default()
-            },
+            other_list: List::default(),
+            last_minute: None,
         })
     }
 
@@ -165,13 +209,60 @@ impl Session {
             mut query,
             action,
         } = request;
+        let minute = now.with_second(0);
         let mut reveal = None;
         match action {
-            Action::Read {} => {}
+            Action::Read {} => {
+                self.store.refresh_if_changed(&mut self.list)?;
+            }
+            Action::Poll {} => {
+                if !self.store.refresh_if_changed(&mut self.list)? && self.last_minute == minute {
+                    return Ok("null".into());
+                }
+            }
+            Action::Add { view, title } => {
+                let title = title.trim();
+                anyhow::ensure!(!title.is_empty(), "Enter a title.");
+                let todo = Todo {
+                    title: title.into(),
+                    ..Todo::default()
+                };
+                let key = self.store.write_for(view, None, Some(&todo))?;
+                if view == self.store.view() {
+                    self.list.apply(key, Some(todo));
+                }
+                return Ok("true".into());
+            }
+            Action::Export { view } => {
+                let mut output = Vec::new();
+                self.store.export_for(view, &mut output)?;
+                return Ok(String::from_utf8(output)?);
+            }
+            Action::Select { id } => {
+                self.index(id)?;
+                self.list.select_result(id);
+                query.clear();
+                reveal = Some(id);
+            }
+            Action::Step { offset } => {
+                self.list.step(offset);
+                reveal = self.list.selected_id();
+            }
+            Action::MoveSelected { offset } => {
+                if let Some(path) = self.list.step_path(offset) {
+                    let inverse = self.store.reorder(&path)?;
+                    self.list.apply_move(inverse, false);
+                    reveal = self.list.selected_id();
+                }
+            }
+            Action::ToggleCompleted {} => self.list.toggle_completed(),
             Action::SwitchView { view } => {
                 reveal = self
                     .store
                     .switch_view(view, &mut self.list, &mut self.other_list)?;
+                if let Some(id) = reveal {
+                    self.list.select_result(id);
+                }
                 query.clear();
             }
             Action::Preview { input } => {
@@ -209,11 +300,13 @@ impl Session {
                     .store
                     .write(Some(self.list.items[i].key), Some(&todo))?;
                 self.list.apply(key, Some(todo));
+                reveal = self.list.selected_id();
             }
             Action::Delete { id } => {
                 let key = self.list.items[self.index(id)?].key;
                 self.store
                     .save_details(&mut self.list, Some(key), None, &[])?;
+                reveal = self.list.selected_id();
             }
             Action::Nest { id, parent } => {
                 let key = self.list.items[self.index(id)?].key;
@@ -232,29 +325,40 @@ impl Session {
             Action::Transfer { id, to } => {
                 let key = self.list.items[self.index(id)?].key;
                 self.store.transfer(&mut self.list, key, to)?;
+                reveal = self.list.selected_id();
             }
             Action::Undo {} => {
                 self.store.undo(&mut self.list)?;
                 reveal = self.list.selected_id();
             }
         }
-        let mut rows = self.list.outline();
-        if !query.trim().is_empty() {
-            let hits = SearchResults::new(&self.list, &query, None);
-            let mut matched = vec![false; self.list.items.len()];
-            for hit in hits.hits {
-                matched[hit.index] = true;
+        self.last_minute = minute;
+        let rows = self.list.outline();
+        let mut items = Vec::new();
+        if query.trim().is_empty() {
+            items = rows
+                .into_iter()
+                .map(|row| Row::new(&self.list, row, now))
+                .collect();
+        } else {
+            let mut by_index: std::collections::HashMap<_, _> =
+                rows.into_iter().map(|r| (r.index, r)).collect();
+            for hit in SearchResults::new(&self.list, &query, None).hits {
+                let Some(row) = by_index.remove(&hit.index) else {
+                    continue;
+                };
+                let mut item = Row::new(&self.list, row, now);
+                item.title_match = hit.title.map(|r| Snippet::new(item.title, r));
+                item.description_match = hit.description.map(|r| Snippet::new(item.description, r));
+                items.push(item);
             }
-            rows.retain(|row| matched[row.index]);
         }
-        let items = rows
-            .into_iter()
-            .map(|row| Row::new(&self.list, row, now))
-            .collect();
         Ok(serde_json::to_string(&Snapshot {
             view: self.store.view(),
             items,
             can_undo: !self.list.history.is_empty(),
+            selected: self.list.selected_id(),
+            completed_expanded: self.list.completed_expanded,
             reveal,
         })?)
     }
@@ -318,6 +422,43 @@ mod tests {
     fn send(session: &mut Session, now: &str, action: Value) -> Result<Value> {
         let request = serde_json::from_value(json!({"now": now, "query": "", "action": action}))?;
         Ok(serde_json::from_str(&session.run(request)?)?)
+    }
+
+    #[test]
+    fn polling_tracks_other_writers_and_the_minute_even_after_an_export() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut window = Session::open(folder.path())?;
+        let before = "2026-12-31T23:59:58";
+        let after = "2027-01-01T00:00:00";
+        let draft = TodoDraft {
+            title: "Send receipts".into(),
+            deadline: "today".into(),
+            ..TodoDraft::default()
+        };
+        let saved = send(
+            &mut window,
+            before,
+            json!({"save": {"draft": draft, "asNew": false}}),
+        )?;
+        assert_eq!(saved["items"][0]["deadline"]["urgency"], "Today");
+        assert!(send(&mut window, before, json!({"poll": {}}))?.is_null());
+
+        let mut shortcut = Session::open(folder.path())?;
+        send(
+            &mut shortcut,
+            before,
+            json!({"add": {"view": "Personal", "title": "Call"}}),
+        )?;
+        let export = send(&mut window, before, json!({"export": {"view": "Personal"}}))?;
+        assert_eq!(export[1]["title"], "Call");
+        let updated = send(&mut window, before, json!({"poll": {}}))?;
+        assert_eq!(updated["items"][1]["title"], "Call");
+        assert_eq!(updated["selected"], saved["selected"]);
+        assert_eq!(updated["canUndo"], true);
+        let midnight = send(&mut window, after, json!({"poll": {}}))?;
+        assert_eq!(midnight["items"][0]["deadline"]["urgency"], "Overdue");
+        assert!(send(&mut window, after, json!({"poll": {}}))?.is_null());
+        Ok(())
     }
 
     #[test]

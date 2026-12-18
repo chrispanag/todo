@@ -2,6 +2,13 @@ import SwiftUI
 
 @main
 struct TodosApp: App {
+    var body: some Scene {
+        WindowGroup { TodosWindow() }
+    }
+}
+
+// Each iPad window keeps its own selection, search, drafts and undo history.
+private struct TodosWindow: View {
     @State private var store: TodoStore = {
         #if DEBUG
         if let name = ProcessInfo.processInfo.environment["TODOS_UI_TEST"], let id = UUID(uuidString: name) {
@@ -11,11 +18,9 @@ struct TodosApp: App {
         return TodoStore()
     }()
 
-    var body: some Scene {
-        WindowGroup {
-            TodosView(store: store)
-                .tint(.iris)
-        }
+    var body: some View {
+        TodosView(store: store)
+            .tint(.iris)
     }
 }
 

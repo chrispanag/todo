@@ -58,6 +58,8 @@ impl Store {
             return Err(error.into());
         }
         let mut db = Connection::open(path)?;
+        // Concurrent full-sync commits from the app and scripts can hold the
+        // writer slot in bursts. Allow the same wait for startup and writes.
         db.busy_timeout(Duration::from_secs(2))?;
         // Two first launches may both hold read locks while switching to WAL.
         // SQLite can return BUSY immediately instead of calling the busy handler.
@@ -102,7 +104,6 @@ impl Store {
             }
             tx.commit()?;
         }
-        db.busy_timeout(Duration::from_millis(500))?;
         let last: String =
             db.query_row("SELECT last_view FROM preferences", [], |row| row.get(0))?;
         let view = match last.as_str() {
@@ -282,10 +283,19 @@ impl Store {
 
     /// The caller publishes this revision only once the transaction commits.
     pub fn write(&mut self, expected: Option<Key>, value: Option<&Todo>) -> Result<Key> {
+        self.write_for(self.view, expected, value)
+    }
+
+    pub(crate) fn write_for(
+        &mut self,
+        view: TodoView,
+        expected: Option<Key>,
+        value: Option<&Todo>,
+    ) -> Result<Key> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let key = write_row(&tx, self.view, expected, value)?;
+        let key = write_row(&tx, view, expected, value)?;
         if value.is_none_or(|t| t.parent.is_some()) {
             check_hierarchy(&tx)?;
         }
@@ -619,7 +629,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn export(&mut self, mut writer: impl Write) -> Result<()> {
+    pub fn export(&self, writer: impl Write) -> Result<()> {
+        self.export_for(self.view, writer)
+    }
+
+    pub(crate) fn export_for(&self, view: TodoView, mut writer: impl Write) -> Result<()> {
         #[derive(serde::Serialize)]
         struct Export<'a> {
             #[serde(flatten)]
@@ -627,7 +641,8 @@ impl Store {
             #[serde(skip_serializing_if = "Vec::is_empty")]
             subtasks: Vec<Export<'a>>,
         }
-        let list = List::new(self.load()?);
+        // A snapshot must not advance the open window's data_version cursor.
+        let list = List::new(self.read_view(view)?);
         let mut branches = std::collections::HashMap::<_, Vec<Export>>::new();
         for row in list.outline().into_iter().rev() {
             let item = &list.items[row.index];

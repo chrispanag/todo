@@ -174,6 +174,58 @@ final class TodosUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Complete Send proposal"].exists)
     }
 
+    func testSwipeMoveAndUndoRestoreRowOrder() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        title.typeText("First\n")
+        title.typeText("Second")
+        app.buttons["Add & close"].tap()
+        let first = app.buttons["First"]
+        let second = app.buttons["Second"]
+        XCTAssertTrue(second.waitForExistence(timeout: 3))
+
+        second.swipeRight(velocity: .slow)
+        let move = app.buttons["Move to Work"]
+        XCTAssertTrue(move.waitForExistence(timeout: 3))
+        capture("Move action", app)
+        move.tap()
+        XCTAssertTrue(second.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(first.exists)
+        app.buttons["Undo"].tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 3))
+        XCTAssertLessThan(first.frame.minY, second.frame.minY)
+
+        // A full swipe performs the same transfer without tapping the action.
+        let start = second.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.5))
+        let end = second.coordinate(withNormalizedOffset: CGVector(dx: 1.03, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(second.waitForNonExistence(timeout: 3))
+        app.buttons["Work"].tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 3))
+        XCTAssertEqual(app.buttons.matching(identifier: "Second").count, 1)
+        XCTAssertFalse(first.exists)
+    }
+
+    func testSearchAndRestoredQuickAddAcceptTypingWithoutAnotherTap() {
+        let app = launch()
+        app.buttons["Search todos"].tap()
+        let search = app.textFields["Search todos"]
+        search.typeText("coffee")
+        XCTAssertEqual(search.value as? String, "coffee")
+        app.buttons["Cancel"].tap()
+
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        title.typeText("Buy coffee")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        XCTAssertEqual(title.value as? String, "Buy coffee")
+        title.typeText("\n")
+        XCTAssertTrue(app.buttons["Complete Buy coffee"].waitForExistence(timeout: 3))
+    }
+
     func testQuickAddSearchUndoAndPersistence() {
         let app = launch()
         capture("Empty", app)
@@ -211,7 +263,7 @@ final class TodosUITests: XCTestCase {
         deadline.typeText("invalid")
         XCTAssertFalse(app.buttons["Save"].isEnabled)
         app.buttons["Tomorrow"].tap()
-        XCTAssertTrue(app.buttons["Save"].isEnabled)
+        XCTAssertTrue(app.buttons["Save"].wait(for: \.isEnabled, toEqual: true, timeout: 3))
         capture("Details", app)
         app.buttons["Save"].tap()
         XCTAssertTrue(app.buttons["Complete Pick up the prints"].waitForExistence(timeout: 3))
@@ -306,5 +358,134 @@ final class TodosUITests: XCTestCase {
         XCTAssertLessThan(app.buttons["Bread"].frame.minY, app.buttons["Coffee"].frame.minY)
         app.buttons["Undo"].tap()
         XCTAssertLessThan(app.buttons["Coffee"].frame.minY, app.buttons["Bread"].frame.minY)
+    }
+
+    func testTitleDragToRowEdgeReordersInsteadOfNesting() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let field = app.textFields["Todo title"]
+        field.typeText("Coffee\n")
+        field.typeText("Bread")
+        app.buttons["Add & close"].tap()
+        let bread = app.buttons["Bread"]
+        let coffee = app.buttons["Coffee"]
+        XCTAssertTrue(bread.waitForExistence(timeout: 3))
+        let start = bread.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+        let end = coffee.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.05))
+        start.press(forDuration: 0.8, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
+        XCTAssertLessThan(bread.frame.minY, coffee.frame.minY)
+        XCTAssertEqual(bread.frame.minX, coffee.frame.minX, accuracy: 1)
+        app.buttons["Undo"].tap()
+        XCTAssertLessThan(coffee.frame.minY, bread.frame.minY)
+    }
+
+    func testSearchRevealsAndSelectsCompletedResult() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let field = app.textFields["Todo title"]
+        field.typeText("Book train\n")
+        field.typeText("Book hotel")
+        app.buttons["Add & close"].tap()
+        app.buttons["Complete Book train"].tap()
+        app.buttons["Search todos"].tap()
+        let search = app.textFields["Search todos"]
+        search.typeText("train")
+        let result = app.buttons["Book train"]
+        XCTAssertTrue(result.waitForExistence(timeout: 3))
+        capture("Find match", app)
+        result.tap()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Book hotel"].exists)
+        XCTAssertTrue(app.buttons["Reopen Book train"].exists)
+        XCTAssertTrue(result.isSelected)
+        XCTAssertFalse(app.navigationBars["Edit todo"].exists)
+        app.buttons["Completed · 1"].tap()
+        XCTAssertTrue(result.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Book hotel"].isSelected)
+    }
+
+    func testKeyboardSelectionAndCommands() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let field = app.textFields["Todo title"]
+        field.typeText("Coffee\n")
+        XCTAssertTrue(app.buttons["Complete Coffee"].waitForExistence(timeout: 3))
+        field.typeText("Bread")
+        app.buttons["Add & close"].tap()
+        let bread = app.buttons["Bread"]
+        let coffee = app.buttons["Coffee"]
+        XCTAssertTrue(bread.waitForExistence(timeout: 3))
+        XCTAssertTrue(bread.isSelected)
+        app.typeKey(.upArrow, modifierFlags: [])
+        XCTAssertTrue(coffee.isSelected)
+        app.typeKey(.downArrow, modifierFlags: .option)
+        XCTAssertLessThan(bread.frame.minY, coffee.frame.minY)
+        XCTAssertTrue(coffee.isSelected)
+        app.typeKey(.space, modifierFlags: [])
+        XCTAssertTrue(app.buttons["Completed · 1"].waitForExistence(timeout: 3))
+        XCTAssertTrue(bread.isSelected)
+        app.typeKey("f", modifierFlags: .command)
+        XCTAssertTrue(app.textFields["Search todos"].waitForExistence(timeout: 3))
+        app.typeKey(.downArrow, modifierFlags: [])
+        XCTAssertTrue(coffee.isSelected)
+        app.textFields["Search todos"].typeText("\n")
+        XCTAssertTrue(app.buttons["Reopen Coffee"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.textFields["Search todos"].waitForNonExistence(timeout: 3))
+        app.typeKey("d", modifierFlags: .command)
+        XCTAssertTrue(app.textFields["Tomorrow at 9am"].waitForExistence(timeout: 3))
+        app.typeKey(".", modifierFlags: .command)
+        XCTAssertTrue(app.textFields["Tomorrow at 9am"].waitForNonExistence(timeout: 3))
+        app.typeKey("m", modifierFlags: [.command, .shift])
+        XCTAssertTrue(coffee.waitForNonExistence(timeout: 3))
+        app.buttons["Work"].tap()
+        XCTAssertTrue(coffee.waitForExistence(timeout: 3))
+    }
+
+    func testAboutAndExportMenu() {
+        let app = launch()
+        let more = app.buttons["More options"]
+        more.tap()
+        let personalExport = app.buttons["Export Personal as JSON"]
+        XCTAssertTrue(personalExport.waitForExistence(timeout: 3))
+        capture("More options", app)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65)).tap()
+        XCTAssertTrue(personalExport.waitForNonExistence(timeout: 3))
+        app.buttons["Work"].tap()
+        more.tap()
+        XCTAssertTrue(app.buttons["Export Work as JSON"].waitForExistence(timeout: 3))
+        app.buttons["About Todos"].tap()
+        XCTAssertTrue(app.navigationBars["About Todos"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Version '")).firstMatch.exists)
+        capture("About Todos", app)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["Work"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Work"].isSelected)
+        more.tap()
+        app.buttons["Export Work as JSON"].tap()
+        // The system Files picker may need a cold start on a fresh simulator.
+        XCTAssertTrue(app.buttons["Save"].waitForExistence(timeout: 30))
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["New todo"].waitForExistence(timeout: 4))
+    }
+
+    func testSwitchWhileEditingDeadline() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let field = app.textFields["Todo title"]
+        field.typeText("Collect order")
+        app.buttons["Deadline"].tap()
+        let deadline = app.textFields["Tomorrow at 9am"]
+        XCTAssertTrue(deadline.waitForExistence(timeout: 3))
+        deadline.typeText("tomorrow")
+        app.buttons["Switch to Work"].tap()
+        XCTAssertTrue(app.buttons["New todo"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["Work"].isSelected)
+        app.buttons["Personal"].tap()
+        XCTAssertTrue(deadline.waitForExistence(timeout: 4))
+        XCTAssertEqual(deadline.value as? String, "tomorrow")
+        XCTAssertEqual(field.value as? String, "Collect order")
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Complete Collect order"].waitForExistence(timeout: 4))
+        XCTAssertFalse(field.exists)
     }
 }

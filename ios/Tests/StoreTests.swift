@@ -161,6 +161,88 @@ struct StoreTests {
 
         let blocked = TodoStore(folder: folder.appending(path: "todos.sqlite3"))
         precondition(blocked.loadError != nil)
+        try checkNavigation(in: folder.appending(path: "navigation"))
+        try checkCommands(in: folder.appending(path: "commands"))
         print("Todos Swift/Rust integration tests passed")
+    }
+
+    @MainActor private static func checkNavigation(in folder: URL) throws {
+        let store = TodoStore(folder: folder)
+        var trip = Draft(title: "Trip")
+        trip.subtasks = [Draft.Child(value: Subtask(title: "Tickets")),
+                         Draft.Child(value: Subtask(title: "Hotel"))]
+        precondition(store.perform(.save(draft: trip)))
+        let parent = store.snapshot.items[0]
+        let tickets = store.snapshot.items[1]
+        let hotel = store.snapshot.items[2]
+        precondition(store.perform(.save(draft: Draft(title: "Coffee"))))
+        let coffee = store.snapshot.items[3]
+        precondition(store.perform(.select(id: parent.id)))
+        precondition(store.perform(.step(offset: 1)) && store.snapshot.selected == tickets.id)
+        precondition(store.perform(.moveSelected(offset: 1)) && store.snapshot.selected == tickets.id)
+        precondition(store.snapshot.items.map(\.title) == ["Trip", "Hotel", "Tickets", "Coffee"])
+        precondition(store.perform(.moveSelected(offset: 1)) && store.snapshot.items[2].id == tickets.id)
+        precondition(store.perform(.undo) && store.snapshot.items[1].id == tickets.id)
+        store.drop(coffee.id, relativeTo: parent, below: false)
+        precondition(store.snapshot.items.map(\.title) == ["Coffee", "Trip", "Tickets", "Hotel"])
+        store.drop(coffee.id, relativeTo: hotel, below: true)
+        precondition(store.snapshot.items.first?.id == coffee.id)
+        precondition(store.perform(.toggle(id: parent.id)))
+        precondition(store.snapshot.selected == coffee.id && !store.snapshot.completedExpanded)
+        precondition(store.perform(.step(offset: 1)) && store.snapshot.selected == coffee.id)
+        store.query = "TICK"
+        precondition(store.snapshot.items.first?.titleMatch?.matched == "Tick")
+        precondition(store.perform(.select(id: tickets.id)))
+        precondition(store.query.isEmpty && store.snapshot.completedExpanded)
+        precondition(store.snapshot.reveal == tickets.id && store.snapshot.items.count == 4)
+        precondition(store.perform(.switchView(view: .work)) && !store.snapshot.completedExpanded)
+        precondition(store.perform(.switchView(view: .personal)) && store.snapshot.completedExpanded)
+        precondition(store.snapshot.selected == tickets.id)
+        precondition(store.perform(.toggleCompleted) && store.snapshot.selected == coffee.id)
+    }
+
+    @MainActor private static func checkCommands(in folder: URL) throws {
+        let commands = TodoCommands(folder: folder)
+        let store = TodoStore(folder: folder)
+        precondition(store.perform(.switchView(view: .work)))
+        precondition(store.protect(Draft(title: "Unfinished", quick: true)))
+        try commands.add("  Weekend  ", to: .personal)
+        try commands.add("Project", to: .work)
+        do {
+            try commands.add("  ", to: .work)
+            fatalError("Empty title accepted")
+        } catch { }
+        let export = try store.export()
+        let same = try commands.export(.work)
+        precondition(export == same)
+        precondition(store.perform(.poll) && store.snapshot.items.map(\.title) == ["Project"])
+        precondition(!store.snapshot.canUndo && store.snapshot.view == .work)
+        precondition(store.drafts().first?.title == "Unfinished")
+        let personal = try commands.export(.personal)
+        let contents = try JSONSerialization.jsonObject(with: personal) as! [[String: Any]]
+        precondition(contents.count == 1 && contents.first?["title"] as? String == "Weekend")
+        let second = TodoStore(folder: folder)
+        precondition(second.snapshot.view == .work)
+        let todo = second.snapshot.items[0]
+        var stale = Draft(original: todo)
+        stale.title = "My version"
+        var changes = Draft(original: todo)
+        changes.description = "Check\n🚉 Athens train"
+        changes.newSubtask = "Book"
+        precondition(second.perform(.save(draft: changes)))
+        precondition(second.perform(.toggle(id: todo.id)))
+        precondition(!store.perform(.save(draft: stale)))
+        precondition(stale.conflicts(with: store.snapshot.items))
+        store.query = "ATHENS"
+        precondition(store.snapshot.items.first?.descriptionMatch?.matched == "Athens")
+        let json = try JSONSerialization.jsonObject(with: store.export()) as! [[String: Any]]
+        precondition(json.count == 1 && json[0]["done"] as? Bool == true)
+        precondition(json[0]["id"] == nil && json[0]["revision"] == nil)
+        let children = json[0]["subtasks"] as! [[String: Any]]
+        precondition(children.first?["title"] as? String == "Book")
+        store.query = ""
+        precondition(store.perform(.save(draft: stale, asNew: true)))
+        precondition(store.snapshot.items.map(\.title) == ["Project", "Book", "My version"])
+        precondition(second.perform(.read) && second.snapshot.items.count == 3)
     }
 }

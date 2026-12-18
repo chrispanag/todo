@@ -72,3 +72,52 @@ impl List {
         }
     }
 }
+
+pub fn excerpt(text: &str, range: Range<usize>) -> (String, Range<usize>) {
+    // Start at the matching line, cropping long prefixes at a word boundary.
+    let before = &text[..range.start];
+    let line = before.rsplit_once('\n').map_or(before, |(_, line)| line);
+    let mut snippet = if line.chars().nth(24).is_some() {
+        let (start, _) = line.char_indices().rev().nth(15).unwrap();
+        let tail = &line[start..];
+        let context = tail
+            .split_once(char::is_whitespace)
+            .map_or(tail, |(_, rest)| rest);
+        format!("…{context}")
+    } else {
+        line.to_owned()
+    };
+    let start = snippet.len();
+    snippet.push_str(&text[range.clone()]);
+    snippet.extend(
+        text[range.end..]
+            .chars()
+            .take(100)
+            .take_while(|&ch| ch != '\n'),
+    );
+    (
+        snippet.replace(['\t', '\r'], " "),
+        start..start + range.len(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_preserves_short_titles_and_highlight_offsets_in_long_notes() {
+        let title = "File last year's budget report";
+        assert_eq!(excerpt(title, 17..23), (title.into(), 17..23));
+        let note = "First line\n🚉 Verify the travel budget and research passes.\nLast line";
+        let start = note.find("budget").unwrap();
+        let (text, highlight) = excerpt(note, start..start + 6);
+        assert_eq!(text, "🚉 Verify the travel budget and research passes.");
+        assert_eq!(&text[highlight], "budget");
+        let long = format!("{}travel budget", "Café ".repeat(20));
+        let (text, highlight) = excerpt(&long, long.len() - 6..long.len());
+        assert!(text.starts_with('…'));
+        assert!(text.ends_with("travel budget"));
+        assert_eq!(&text[highlight], "budget");
+    }
+}

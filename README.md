@@ -23,13 +23,13 @@ Todos saves unfinished work locally as you type. If you close the app, Quick Add
 
 Drafts keep notes, subtask changes, the last subtask you're typing and even a partial deadline. A phrase like `tomorrow` keeps the date you saw in the preview. Editing a saved todo leaves the original unchanged until you save.
 
-**Save** or **Add** finishes the draft. **Cancel** or **Esc** discards it. Empty drafts and unchanged edits don't reopen. Drafts stay out of counts, search, undo history and JSON exports.
+**Save** or **Add** finishes the draft. **Cancel** discards it. In Details, use **Esc** on Mac or **⌘.** (Command–period) on an iPhone or iPad keyboard. Empty drafts and unchanged edits don't reopen. Drafts stay out of counts, search, undo history and JSON exports.
 
 ## Subtasks
 
 Open **Details** for a new todo or edit an existing one. **Add a subtask** is between the description and deadline. Type a title and press **Return** or **+** to add another. **Save** includes the last title you typed. You can rename and check off subtasks here too. **Cancel** discards the draft, and **Undo** reverses the whole save.
 
-To nest an existing todo, drag its title onto the highlighted row of another todo or subtask. On iPhone and iPad, touch and hold the title first. On Mac, drop in the middle of the row to nest, or at an edge when you see a line to reorder. Open a subtask and choose **Make top-level** to move it back out.
+To nest an existing todo, drag its title onto the highlighted row of another todo or subtask. On iPhone and iPad, touch and hold the title first. Drop in the middle of the row to nest, or at an edge when you see a line to reorder. Open a subtask and choose **Make top-level** to move it back out.
 
 Subtasks appear indented, with their own notes, deadlines and checkboxes. A parent shows how many of its direct subtasks are complete. The open and completed counts refer to top-level todos. Completing a parent puts the whole group under **Completed** and keeps each subtask's checkbox as it was.
 
@@ -39,7 +39,17 @@ Reordering moves a todo among others with the same parent. Moving a todo to the 
 
 Tap **New todo** and type a title. Tap the up arrow or press **Return** to save and keep adding. Tap **Add & close** to finish with one entry. **Details** keeps your title and lets you add a description, subtasks and a deadline. Use **Today**, **Tomorrow**, **Pick date** or the [deadline phrases](#deadlines) below.
 
-Tap a circle to complete or reopen a todo. Tap the title to edit it, or swipe left to delete. Tap **Completed** to reveal finished todos. Search includes their titles and descriptions even when collapsed. Use the up/down arrows to show drag handles for reordering within each section. The curved arrow undoes saved changes until the app quits.
+Tap a circle to complete or reopen a todo. Tap the title to edit it, or swipe left for **Deadline** and **Delete**. The calendar in Quick Add opens Details at the deadline field. To leave a draft in its list while you work on the other one, scroll to the bottom of Details and tap **Switch to Work** or **Switch to Personal**.
+
+Tap **Completed** to reveal finished todos. Search highlights matches in titles and notes, including completed items even when collapsed. Tap a result to see it in the list with its parent and subtasks, or swipe left and choose **Edit**. Cancel returns to your previous selection.
+
+Use the up/down arrows to show drag handles for reordering within each section. The curved arrow undoes saved changes until the app quits. With an external keyboard, use the [list shortcuts](#mac-keyboard-shortcuts) below. In search, use **↑** and **↓** to select a result and **Return** to show it in the list.
+
+### Export and Shortcuts
+
+Tap **… → Export Personal as JSON** or **Export Work as JSON** to save the current list in Files. The file uses the [Mac export format](#scripts-and-json-export) and includes completed todos, subtasks, notes and deadlines. **… → About Todos** shows the app version, build and acknowledgements.
+
+In Apple's Shortcuts app, choose **Todos** and add **Add Todo** or **Export Todos as JSON** to a shortcut. Both actions default to Personal and let you choose Work without switching the list in the app. Export returns a file you can pass to **Save File**. The app checks for changes when you return and every two seconds while active. If a todo changed while you were editing, **Save as new** keeps your draft as a separate todo.
 
 ### Build for iOS
 

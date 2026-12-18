@@ -3,7 +3,9 @@ import SwiftUI
 struct TodoEditor: View {
     let store: TodoStore
     @State var draft: Draft
+    let focusDeadline: Bool
     let onFinish: () -> Void
+    let onSwitch: () -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
     @State private var preview: Deadline?
@@ -29,15 +31,15 @@ struct TodoEditor: View {
                     TextField("Todo title", text: $draft.title)
                         .font(.headline)
                         .focused($focus, equals: .title)
-                        .submitLabel(.next)
-                        .onSubmit { focus = .description }
+                        .submitLabel(.done)
+                        .onSubmit { if valid && !conflict { save() } }
                     TextField("Add a description", text: $draft.description, axis: .vertical)
                         .lineLimit(1...8)
                         .focused($focus, equals: .description)
                         .accessibilityIdentifier("todoDescription")
                     subtaskRows
                 }
-                Section("Deadline") {
+                Section {
                     HStack {
                         TextField("Tomorrow at 9am", text: Binding(
                             get: { draft.deadline },
@@ -81,6 +83,10 @@ struct TodoEditor: View {
                             .foregroundStyle(due.color)
                             .font(.footnote.weight(.medium))
                     }
+                } header: {
+                    Button("Deadline") { selectDeadline() }
+                        .foregroundStyle(.secondary)
+                        .keyboardShortcut("d")
                 }
                 if draft.original?.parent != nil {
                     Toggle("Make top-level", isOn: $draft.promote)
@@ -92,14 +98,25 @@ struct TodoEditor: View {
                 if let error = store.saveError {
                     Text(error).foregroundStyle(.red)
                 }
+                let destination = store.snapshot.view.other
+                Section {
+                    Button("Switch to \(destination.rawValue)", systemImage: destination == .personal ? "house" : "briefcase") {
+                        guard store.protect(draft) else { return }
+                        finished = true
+                        onSwitch()
+                        dismiss()
+                    }
+                    .keyboardShortcut(destination == .personal ? "1" : "2")
+                } footer: {
+                    Text("Your draft stays in \(store.snapshot.view.rawValue).")
+                }
             }
             .navigationTitle(draft.original == nil ? "New todo" : "Edit todo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        if store.discard(editing: draft.original != nil) { finish() }
-                    }
+                    Button("Cancel", role: .cancel, action: cancel)
+                        .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if conflict {
@@ -113,7 +130,11 @@ struct TodoEditor: View {
             }
             .onAppear {
                 resolve(draft.resolved ?? draft.deadline)
-                if draft.original == nil { focus = draft.title.isEmpty ? .title : .description }
+                if focusDeadline {
+                    selectDeadline()
+                } else if draft.original == nil {
+                    focus = draft.title.isEmpty ? .title : .description
+                }
             }
             .onChange(of: focus) { _, field in
                 if field == .deadline { showPicker = false }
@@ -124,7 +145,23 @@ struct TodoEditor: View {
             .onChange(of: date) { _, _ in applyPicker() }
             .onChange(of: timed) { _, _ in applyPicker() }
         }
+        .background {
+            Button("Discard draft", action: cancel)
+                .keyboardShortcut(".")
+                .frame(width: 0, height: 0)
+                .clipped()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         .interactiveDismissDisabled()
+    }
+
+    private func selectDeadline() {
+        focus = .deadline
+        Task { @MainActor in
+            UIApplication.shared.sendAction(#selector(UIResponderStandardEditActions.selectAll(_:)),
+                                            to: nil, from: nil, for: nil)
+        }
     }
 
     @ViewBuilder private var subtaskRows: some View {
@@ -227,6 +264,10 @@ struct TodoEditor: View {
 
     private func applyPicker() {
         if showPicker { setDeadline(formatter.string(from: date)) }
+    }
+
+    private func cancel() {
+        if !finished && store.discard(editing: draft.original != nil) { finish() }
     }
 
     private func finish() {

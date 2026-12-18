@@ -18,6 +18,12 @@ struct Subtask: Codable, Equatable {
     var done = false
 }
 
+struct Snippet: Decodable, Equatable {
+    let before: String
+    let matched: String
+    let after: String
+}
+
 struct Todo: Identifiable, Decodable, Equatable {
     let id: UUID
     let revision: Int64
@@ -29,6 +35,8 @@ struct Todo: Identifiable, Decodable, Equatable {
     let depth: Int
     let completedSection: Bool
     let subtasks: [Subtask]
+    let titleMatch: Snippet?
+    let descriptionMatch: Snippet?
 }
 
 // Mirrors TodoDraft in Rust. SwiftUI row identities are local to the editor.
@@ -83,7 +91,7 @@ struct Draft: Identifiable, Codable, Equatable {
     }
 }
 
-enum TodoView: String, Codable, CaseIterable {
+enum TodoView: String, Codable, CaseIterable, Sendable {
     case personal = "Personal"
     case work = "Work"
 
@@ -94,11 +102,22 @@ struct Snapshot: Decodable {
     var view: TodoView = .personal
     var items: [Todo] = []
     var canUndo = false
+    var selected: UUID?
+    var completedExpanded = false
     var reveal: UUID?
+
+    var selection: Todo? { items.first { $0.id == selected } }
 }
 
 enum Action: Encodable {
     case read
+    case poll
+    case add(view: TodoView, title: String)
+    case export(view: TodoView)
+    case select(id: UUID)
+    case step(offset: Int)
+    case moveSelected(offset: Int)
+    case toggleCompleted
     case switchView(view: TodoView)
     case preview(input: String)
     case drafts
@@ -127,7 +146,8 @@ private struct StoreError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-// All calls are serialized by TodoStore. Rust owns the connection, lists and undo stacks.
+// Each session owns a Rust connection, lists and undo stacks. The UI uses its
+// session on the main actor. Each Shortcuts invocation gets a separate session.
 private final class Session {
     let handle: OpaquePointer
 
@@ -144,6 +164,10 @@ private final class Session {
     deinit { todos_close(handle) }
 
     func run<T: Decodable>(_ action: Action, query: String) throws -> T {
+        try JSONDecoder().decode(T.self, from: response(action, query: query))
+    }
+
+    func response(_ action: Action, query: String = "") throws -> Data {
         let data = try JSONEncoder().encode(Request(action: action, query: query))
         var result: UnsafeMutablePointer<CChar>?
         if let error = todos_run(handle, String(decoding: data, as: UTF8.self), &result) {
@@ -152,7 +176,22 @@ private final class Session {
         }
         guard let result else { throw StoreError(message: "No response from Todos.") }
         defer { todos_free(result) }
-        return try JSONDecoder().decode(T.self, from: Data(bytes: result, count: strlen(result)))
+        return Data(bytes: result, count: strlen(result))
+    }
+}
+
+struct TodoCommands {
+    static let directory = URL.applicationSupportDirectory.appending(path: "Todos")
+    let folder: URL
+
+    init(folder: URL = directory) { self.folder = folder }
+
+    func add(_ title: String, to view: TodoView) throws {
+        let _: Bool = try Session(folder: folder).run(.add(view: view, title: title), query: "")
+    }
+
+    func export(_ view: TodoView) throws -> Data {
+        try Session(folder: folder).response(.export(view: view))
     }
 }
 
@@ -173,9 +212,14 @@ final class TodoStore {
         }
     }
 
-    init(folder: URL = URL.applicationSupportDirectory.appending(path: "Todos")) {
+    init(folder: URL = TodoCommands.directory) {
         self.folder = folder
         open()
+    }
+
+    func export() throws -> Data {
+        guard let session else { throw StoreError(message: "Couldn’t open Todos.") }
+        return try session.response(.export(view: snapshot.view))
     }
 
     func open() {
@@ -231,16 +275,34 @@ final class TodoStore {
     func perform(_ action: Action) -> Bool {
         guard let session else { return false }
         do {
-            snapshot = try session.run(action, query: query)
-            if case .switchView = action {
+            if let updated: Snapshot = try session.run(action, query: query) {
+                snapshot = updated
+            }
+            switch action {
+            case .switchView, .select:
                 searchText = ""
                 saveError = nil
+            case .read, .poll: break
+            default: saveError = nil
             }
             return true
         } catch {
+            // A conflicting edit should offer Save as new immediately.
+            if case .save = action, let latest: Snapshot = try? session.run(.read, query: query) {
+                snapshot = latest
+            }
             saveError = error.localizedDescription
             return false
         }
+    }
+
+    func drop(_ id: UUID, relativeTo target: Todo, below: Bool) {
+        let siblings = snapshot.items.filter {
+            $0.parent == target.parent && $0.completedSection == target.completedSection
+        }
+        guard let from = siblings.firstIndex(where: { $0.id == id }),
+              let to = siblings.firstIndex(where: { $0.id == target.id }) else { return }
+        move(IndexSet(integer: from), to: to + (below ? 1 : 0), in: siblings)
     }
 
     func move(_ source: IndexSet, to destination: Int, in section: [Todo]) {
