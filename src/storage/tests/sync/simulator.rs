@@ -4,7 +4,11 @@ use super::*;
 use crate::model::portable::{Placement, PortableSnapshot, PortableTodo};
 use tempfile::TempDir;
 
+mod checkpoint;
 mod resolution;
+
+use checkpoint::Checkpoint;
+use rusqlite::Transaction;
 
 #[derive(Default)]
 pub(super) struct Relay {
@@ -26,6 +30,7 @@ impl Relay {
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub(super) struct Upload {
     pub cursor: usize,
     pub bytes: Vec<u8>,
@@ -34,85 +39,130 @@ pub(super) struct Upload {
 
 pub(super) struct Device {
     pub store: Store,
-    pub dir: TempDir,
-    pub cursor: usize,
-    base: State,
+    dir: TempDir,
 }
 
 impl Device {
     pub fn new() -> Result<Self> {
         let dir = tempdir()?;
-        Ok(Self {
-            store: Store::open(dir.path())?,
-            dir,
-            cursor: 0,
-            base: State::default(),
-        })
+        let mut store = Store::open(dir.path())?;
+        Checkpoint::init(&mut store.db)?;
+        Ok(Self { store, dir })
     }
 
-    pub fn prepare(&self) -> Result<Option<Upload>> {
-        let (changes, receipts): (Vec<_>, Vec<_>) = self
+    pub fn restart(self) -> Result<Self> {
+        let Self { store, dir } = self;
+        drop(store);
+        let store = Store::open(dir.path())?;
+        Ok(Self { store, dir })
+    }
+
+    pub fn cursor(&self) -> Result<usize> {
+        let n: i64 = self.store.db.query_row(
+            "SELECT cursor FROM sync_checkpoint WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n)?)
+    }
+
+    pub fn prepare(&mut self) -> Result<Option<Upload>> {
+        let tx = self
             .store
-            .pending_changes()?
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let checkpoint = Checkpoint::read(&tx)?;
+        if let Some(upload) = checkpoint.upload {
+            return Ok(Some(upload));
+        }
+        let (changes, receipts): (Vec<_>, Vec<_>) = Store::pending_in(&tx)?
             .into_iter()
             .map(|p| (p.change, p.receipt))
             .unzip();
         if changes.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Upload {
-            cursor: self.cursor,
-            bytes: serde_json::to_vec(&changes)?,
+        let bytes = serde_json::to_vec(&changes)?;
+        if checkpoint.base.apply(changes)? == checkpoint.base {
+            // An offline edit followed by undo can leave a revision pending.
+            Store::acknowledge_in(&tx, &receipts)?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        let upload = Upload {
+            cursor: checkpoint.cursor,
+            bytes,
             receipts,
-        }))
+        };
+        Checkpoint::stage(&tx, &upload)?;
+        tx.commit()?;
+        Ok(Some(upload))
     }
 
     pub fn send(&mut self, relay: &mut Relay, upload: &Upload) -> Result<usize> {
-        ensure!(upload.cursor == self.cursor, "stale upload");
-        let next = self.base.replay(&upload.bytes)?;
-        // Both devices may have made exactly the same edit while offline.
-        if next == self.base {
-            return self.store.acknowledge_changes(&upload.receipts);
-        }
-        relay.append(self.cursor, &upload.bytes)?;
-        let cleared = self.store.acknowledge_changes(&upload.receipts)?;
-        self.base = next;
-        self.cursor += 1;
-        Ok(cleared)
+        let checkpoint = Checkpoint::read(&self.store.db)?;
+        ensure!(checkpoint.upload.as_ref() == Some(upload), "stale upload");
+        checkpoint.base.replay(&upload.bytes)?;
+        // No SQLite transaction spans the network boundary. A successful
+        // reply and recovery after a lost reply use the same pull path.
+        relay.append(upload.cursor, &upload.bytes)?;
+        self.pull(relay)
     }
 
-    pub fn pull(&mut self, relay: &Relay) -> Result<()> {
-        let batches = relay
-            .batches
-            .get(self.cursor..)
-            .context("relay lost history")?;
+    pub fn pull(&mut self, relay: &Relay) -> Result<usize> {
+        let cursor = self.cursor()?;
+        let mut batches = relay.batches.get(cursor..).context("relay lost history")?;
         if batches.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let mut remote = self.base.clone();
+        let tx = Transaction::new_unchecked(&self.store.db, TransactionBehavior::Immediate)?;
+        let checkpoint = Checkpoint::read(&tx)?;
+        ensure!(
+            checkpoint.cursor == cursor,
+            "another worker advanced the cursor"
+        );
+        let mut base = checkpoint.base;
+        let mut cleared = 0;
+        // The relay is append-only. A different batch at the reserved slot
+        // proves this upload lost the race. Rebase the latest pending rows
+        // without acknowledging any of the rejected receipts.
+        if let Some(upload) = checkpoint.upload
+            && upload.bytes == batches[0]
+        {
+            base = base.replay(&upload.bytes)?;
+            cleared = Store::acknowledge_in(&tx, &upload.receipts)?;
+            batches = &batches[1..];
+        }
+        let mut remote = base.clone();
         for bytes in batches {
             remote = remote.replay(bytes)?;
         }
-        let version = self.store.version()?;
-        let pending = self.store.pending_changes()?;
-        if self.cursor == 0 && pending.is_empty() {
-            self.store.restore_portable_snapshot(remote.snapshot()?)?;
-        } else {
-            let local = self.base.apply(pending.into_iter().map(|p| p.change))?;
-            let merged = self.base.resolve(&local, &remote);
-            install(&mut self.store, version, &merged, &remote)?;
+        if !batches.is_empty() {
+            let pending = Store::pending_in(&tx)?;
+            if cursor == 0 && pending.is_empty() && base.rows.is_empty() {
+                Store::restore_in(&tx, remote.snapshot()?)?;
+            } else {
+                let local = base.apply(pending.into_iter().map(|p| p.change))?;
+                let merged = base.resolve(&local, &remote);
+                install(&self.store, &tx, &merged, &remote)?;
+            }
         }
-        self.cursor = relay.batches.len();
-        self.base = remote;
-        Ok(())
+        Checkpoint::advance(&tx, relay.batches.len(), &remote)?;
+        tx.commit()?;
+        if !batches.is_empty() {
+            self.store.data_version = 0;
+        }
+        Ok(cleared)
     }
 
     pub fn sync(&mut self, relay: &mut Relay) -> Result<()> {
         self.pull(relay)?;
-        if let Some(upload) = self.prepare()? {
+        // An older staged batch may be followed by edits made while offline.
+        while let Some(upload) = self.prepare()? {
             self.send(relay, &upload)?;
         }
-        assert_eq!(self.store.portable_snapshot()?, self.base.snapshot()?);
+        let checkpoint = Checkpoint::read(&self.store.db)?;
+        assert_eq!(self.store.portable_snapshot()?, checkpoint.base.snapshot()?);
         Ok(())
     }
 }
@@ -165,10 +215,8 @@ impl State {
 
 // Keep exactly the changes still needed relative to the relay, including
 // new conflict copies. Commit their receipts and the resolved rows together.
-fn install(store: &mut Store, version: i64, merged: &State, remote: &State) -> Result<()> {
+fn install(store: &Store, tx: &Transaction<'_>, merged: &State, remote: &State) -> Result<()> {
     let snapshot = merged.snapshot()?;
-    let tx = rusqlite::Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
-    ensure!(store.version()? == version, "local writer raced pull");
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
     for id in snapshot.deleted() {
         tx.execute(
@@ -193,7 +241,7 @@ fn install(store: &mut Store, version: i64, merged: &State, remote: &State) -> R
             high
         });
         if slot.is_none() {
-            insert(&tx, view, id, &todo)?;
+            insert(tx, view, id, &todo)?;
         } else {
             tx.execute(
                 "UPDATE todos SET position=?2,title=?3,description=?4,deadline=?5,done=?6,
@@ -206,7 +254,7 @@ fn install(store: &mut Store, version: i64, merged: &State, remote: &State) -> R
             )?;
         }
     }
-    check_hierarchy(&tx)?;
+    check_hierarchy(tx)?;
     ensure!(
         store.portable_snapshot()? == snapshot,
         "pull did not reproduce snapshot"
@@ -220,7 +268,5 @@ fn install(store: &mut Store, version: i64, merged: &State, remote: &State) -> R
         "UPDATE change_tracking SET outline_pending=?1",
         [snapshot.outline() != remote.outline],
     )?;
-    tx.commit()?;
-    store.data_version = 0;
     Ok(())
 }

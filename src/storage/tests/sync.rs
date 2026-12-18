@@ -1,6 +1,7 @@
 use super::*;
 use simulator::{Device, Relay};
 
+mod recovery;
 mod simulator;
 
 fn converge(first: &mut Device, second: &mut Device, relay: &mut Relay) -> Result<()> {
@@ -15,7 +16,7 @@ fn converge(first: &mut Device, second: &mut Device, relay: &mut Relay) -> Resul
         second.store.portable_snapshot()?
     );
     for device in [first, second] {
-        assert_eq!(device.cursor, count);
+        assert_eq!(device.cursor()?, count);
         assert!(device.store.pending_changes()?.is_empty());
     }
     Ok(())
@@ -57,9 +58,10 @@ fn lost_reply_and_retry_after_reopening_keep_a_newer_edit() -> Result<()> {
     mac.sync(&mut relay)?;
     assert_eq!(mac.store.load()?[0].todo.title, "Pack");
     phone.store.write(Some(key), Some(&todo("Pack coats")))?;
-    phone.store = Store::open(phone.dir.path())?;
+    drop(sent);
+    phone = phone.restart()?;
     // Only the old outline receipt still matches.
-    assert_eq!(phone.send(&mut relay, &sent)?, 1);
+    assert_eq!(phone.pull(&relay)?, 1);
     assert_eq!(relay.batches.len(), 1);
     assert_eq!(phone.store.pending_changes()?.len(), 1);
     converge(&mut phone, &mut mac, &mut relay)?;
@@ -133,7 +135,7 @@ fn malformed_batch_and_failed_install_leave_the_cursor_retryable() -> Result<()>
     incomplete.retain(|c| !matches!(c, Change::Outline(_)));
     relay.batches.push(serde_json::to_vec(&incomplete)?);
     assert!(phone.pull(&relay).is_err());
-    assert_eq!(phone.cursor, 1);
+    assert_eq!(phone.cursor()?, 1);
     relay.batches[1] = intact;
     phone.store.db.execute_batch(
         "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON todos WHEN NEW.title='Second'
@@ -146,7 +148,7 @@ fn malformed_batch_and_failed_install_leave_the_cursor_retryable() -> Result<()>
             .to_string()
             .contains("disk full")
     );
-    assert_eq!(phone.cursor, 1);
+    assert_eq!(phone.cursor()?, 1);
     assert_eq!(phone.store.portable_snapshot()?, before);
     assert!(phone.store.pending_changes()?.is_empty());
     phone.store.db.execute_batch("DROP TRIGGER fail_second")?;
@@ -263,7 +265,7 @@ fn conflicting_fields_keep_one_copy_across_rollback_and_retry() -> Result<()> {
             .to_string()
             .contains("no space for copy")
     );
-    assert_eq!(phone.cursor, 1);
+    assert_eq!(phone.cursor()?, 1);
     assert_eq!(phone.store.portable_snapshot()?, before);
     assert_eq!(phone.store.pending_changes()?, queue);
     phone.store.db.execute_batch("DROP TRIGGER fail_copy")?;
@@ -289,8 +291,9 @@ fn conflicting_fields_keep_one_copy_across_rollback_and_retry() -> Result<()> {
     );
     let sent = phone.prepare()?.unwrap();
     relay.append(sent.cursor, &sent.bytes)?;
-    phone.store = Store::open(phone.dir.path())?;
-    assert_eq!(phone.send(&mut relay, &sent)?, 3);
+    drop(sent);
+    phone = phone.restart()?;
+    assert_eq!(phone.pull(&relay)?, 3);
     converge(&mut phone, &mut mac, &mut relay)?;
     let rows = mac.store.load()?;
     assert_eq!(rows.len(), 2);

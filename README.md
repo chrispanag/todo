@@ -212,7 +212,15 @@ Each client [compares both versions with the last synced state](src/storage/test
 
 The client saves the result and its pending changes in one transaction. A committed copy keeps its UUID across retries. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
 
-This runs only in tests. Batches are plaintext and stay in memory. The relay, client cursors, last synced state and in-flight requests last only for the test. Reopening SQLite exercises durable local edits while the simulated client remains alive.
+### Restart and retry
+
+Each simulated device saves a [checkpoint](src/storage/tests/sync/simulator/checkpoint.rs) in its temporary SQLite database. It records the next relay position, the last accepted snapshot, and, while an upload is in flight, the exact outbound bytes and local receipts. The device commits the request before sending it. Only the batch goes to the relay.
+
+After a restart, the device checks the reserved relay position. If the position is empty, the device retries the saved bytes. If those bytes are already there, it acknowledges only matching revisions and keeps newer edits pending. If another batch took that position, the client merges the latest local changes against the saved snapshot and the new relay history.
+
+The client commits the cursor, baseline, acknowledgements and any downloaded edits together. The [recovery tests](src/storage/tests/sync/recovery.rs) close the SQLite connection and discard the client before resuming from disk. Run them with `cargo test --locked --lib storage::tests::sync::recovery`.
+
+The checkpoint table exists only in simulator databases. The relay stays in memory and must retain its append-only history across client restarts. The simulator uses plaintext test data. Neither app enables sync or changes its database schema.
 
 ## Checks
 
