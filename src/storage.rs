@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 mod changes;
 mod portable;
+pub mod sync;
 
 pub use changes::{Change, ChangeReceipt, PendingChange};
 

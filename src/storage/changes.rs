@@ -6,8 +6,7 @@ use uuid::Uuid;
 
 /// Creation, editing and undoing a deletion all send the current value
 /// under the same UUID. Repeated writes collapse into a single change.
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Change {
     Upsert(PortableTodo),
     Delete(Uuid),
@@ -17,8 +16,7 @@ pub enum Change {
 
 /// Opaque local acknowledgement key. A restored copy of the same todo can
 /// have the same UUID and revision, so receipts are scoped to one database.
-#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChangeReceipt {
     store_id: Uuid,
     todo_id: Option<Uuid>,
@@ -101,6 +99,7 @@ impl Store {
 
     /// Pass only receipts for successful writes. A stale or repeated receipt
     /// clears nothing. Return the number of pending records actually cleared.
+    /// Once enrolled, the sync engine owns the queue and its acknowledgements.
     pub fn acknowledge_changes(&mut self, receipts: &[ChangeReceipt]) -> Result<usize> {
         if receipts.is_empty() {
             return Ok(0);
@@ -108,6 +107,7 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(!super::sync::enrolled(&tx)?, "Sync owns this change queue.");
         let cleared = Self::acknowledge_in(&tx, receipts)?;
         tx.commit()?;
         Ok(cleared)

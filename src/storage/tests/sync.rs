@@ -4,6 +4,7 @@ use simulator::{Device, Relay};
 mod encryption;
 mod recovery;
 mod simulator;
+mod transport;
 
 fn converge(first: &mut Device, second: &mut Device, relay: &mut Relay) -> Result<()> {
     first.sync(relay)?;

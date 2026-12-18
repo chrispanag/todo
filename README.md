@@ -191,7 +191,7 @@ The Mac window calls the Rust library directly. On iOS, [TodoStore.swift](ios/To
 
 [`Store::portable_snapshot()`](src/storage/portable.rs) reads both lists in a single query without switching views. The [version 1 Rust model](src/model/portable.rs) separates todo content from an ordered list of UUIDs, views and parent links. It keeps the saved order even when completed subtasks appear last on screen. Deletion markers contain only UUIDs. Local revisions, SQLite positions, drafts and preferences stay on the device.
 
-The model validates IDs and the hierarchy when decoding. `Store::restore_portable_snapshot()` restores both lists in one transaction. It refuses to overwrite any saved todos, deletion markers or pending changes. A failure rolls back the entire restore. Local drafts and preferences survive. Restored rows start at revision 1 with an empty upload queue, and subsequent edits enter the queue normally.
+The model validates IDs and the hierarchy when decoding. `Store::restore_portable_snapshot()` restores both lists in one transaction. Restore before enrolling in sync. It refuses to overwrite any saved todos, deletion markers or pending changes. A failure rolls back the entire restore. Local drafts and preferences survive. Restored rows start at revision 1 with an empty upload queue, and subsequent edits enter the queue normally.
 
 The serialized snapshot is plaintext. This internal Rust API leaves the existing JSON export unchanged and doesn't send data anywhere.
 
@@ -199,9 +199,31 @@ The serialized snapshot is plaintext. This internal Rust API leaves the existing
 
 [`Store::pending_changes()`](src/storage/changes.rs) reads the queue for both lists in a single transaction. Repeated edits to a todo share one entry. Creation, editing and undoing a deletion produce an `Upsert` with the latest content. A `Delete` contains only the UUID. A move, reorder or change of parent queues one `Outline` with the full saved order. Adding or removing a todo also changes the outline, which can become empty.
 
-Reading leaves the queue intact. Keep each receipt local and pass only successful receipts to `Store::acknowledge_changes()`. It returns the number of records cleared. Stale and duplicate receipts are harmless. A receipt from a different database aborts the whole acknowledgement. Keep related content and outline changes together when saving an atomic operation.
+Reading leaves the queue intact. Before sync enrollment, keep each receipt local and pass only successful receipts to `Store::acknowledge_changes()`. It returns the number of records cleared. Stale and duplicate receipts are harmless. A receipt from a different database aborts the whole acknowledgement. Keep related content and outline changes together when saving an atomic operation.
 
 Opening a database upgrades it to [schema version 5](src/changes.sql). The migration keeps pending revisions and includes the outline once if any entries were waiting. Older builds reject the upgraded database. Use a separate `TODOLIST_DATA_DIR` to test different builds side by side.
+
+### Shared sync engine
+
+The [Rust engine](src/storage/sync.rs) owns encryption, merging, retries and acknowledgements. Neither app starts a sync worker yet. CloudKit is the planned transport. The in-memory relay is the only implementation so far.
+
+After the user opts in and pairs the devices, open one worker per database on a background thread. Give it a dedicated connection and a stable history identifier that includes the authenticated account, container and zone.
+
+```rust
+use todolist::{storage::Store, sync::{SyncEngine, Transport}};
+
+let mut engine = SyncEngine::open(Store::local()?, transport.scope())?;
+let report = engine.sync(&mut transport).await?;
+```
+
+Opening the engine requires the existing Keychain key. First enrollment queues existing todos and deletion markers, including rows from a restored snapshot. The database stores a local fingerprint of the key and scope. Stop the worker on an account change. Opening the same database with a different scope or key fails. After enrollment the engine alone can acknowledge changes or install a baseline.
+
+The [async transport interface](src/storage/sync/transport.rs) has two network operations.
+
+- `fetch(cursor)` returns a contiguous page of encrypted batches starting at that position, plus the next free position in the history. The engine verifies pages up to the first observed head before committing a pull.
+- `append(cursor, ciphertext)` conditionally writes one immutable batch and advances the head atomically. An identical retry succeeds. When a different batch occupies the slot, the engine pulls, merges and retries. The engine reads the slot back before acknowledging it. Each pass makes at most eight append attempts.
+
+The adapter must fail requests if the account changes. It owns provider-specific tokens, authentication and network errors. The caller schedules another pass after a failure. No SQLite transaction spans a transport call. The [transport tests](src/storage/tests/sync/transport.rs) exercise partial downloads, ambiguous responses, account changes and concurrent edits.
 
 ### Two-device sync simulator
 
@@ -211,11 +233,11 @@ Run the [sync scenarios](src/storage/tests/sync.rs) without opening either app.
 cargo test --locked --lib storage::tests::sync
 ```
 
-The [test harness](src/storage/tests/sync/simulator.rs) gives the phone and Mac separate temporary SQLite databases. Each sends its pending changes as a single batch and keeps the receipts local. An in-memory relay accepts batches in order. Retrying the same bytes at the same position is safe. A different batch at that position requires a pull first.
+The [test harness](src/storage/tests/sync/simulator.rs) runs the shared engine against separate temporary SQLite databases for the phone and Mac. Each sends its pending changes as a single batch and keeps the receipts local.
 
-Each client [compares both versions with the last synced state](src/storage/tests/sync/simulator/resolution.rs). The relay's acceptance order breaks ties. Device clocks and local revision numbers play no part in that decision.
+Each client [compares both versions with the last synced state](src/storage/sync/resolution.rs). The relay's acceptance order breaks ties. Device clocks and local revision numbers play no part in that decision.
 
-| Concurrent changes | Simulator result |
+| Concurrent changes | Merge result |
 | --- | --- |
 | Different fields on one todo | Merge the title, notes, deadline and completion independently. Identical edits need one upload. |
 | Different values for the same field | Keep the first accepted value on the original. Preserve the other device's complete version in one new top-level todo labeled `(conflict copy)` in its source list. |
@@ -225,11 +247,11 @@ Each client [compares both versions with the last synced state](src/storage/test
 
 The client saves the result and its pending changes in one transaction. A committed copy keeps its UUID across retries. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
 
-### End-to-end encryption in the simulator
+### End-to-end encryption
 
 The test harness uses isolated keys for each shared history. A pairing test transfers a key with the same invitation format the apps use, then exchanges encrypted batches in both directions. The normal simulator tests keep their keys outside SQLite and the relay. They do not read app Keychain items.
 
-The [batch codec](src/storage/tests/sync/simulator/crypto.rs) encrypts the complete change list, including IDs, deletions and list structure, with [RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/). Each new batch uses a [random 24-byte nonce](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction). The wire format is a version byte, nonce, ciphertext and 16-byte authentication tag. The relay can observe batch lengths, order and retries.
+The [batch codec](src/storage/sync/crypto.rs) encrypts the complete change list, including IDs, deletions and list structure, with [RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/). Each new batch uses a [random 24-byte nonce](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction). The wire format is a version byte, nonce, ciphertext and 16-byte authentication tag. The relay can observe batch lengths, order and retries.
 
 The authenticated data includes the protocol name, version, zero-based position and preceding tag (all zeros for the first batch). Each client verifies the batch before decoding it. A wrong key, altered batch, replay at another position or splice onto a different prefix aborts the pull. A relay can still withhold updates or keep two devices on separate valid histories. The shared key does not identify which device wrote a batch.
 
@@ -237,13 +259,13 @@ Run the [encryption tests](src/storage/tests/sync/encryption.rs) with `cargo tes
 
 ### Restart and retry
 
-Each simulated device saves a [checkpoint](src/storage/tests/sync/simulator/checkpoint.rs) in its temporary SQLite database. It records the next relay position, previous authentication tag, last accepted snapshot and, while an upload is in flight, the encrypted batch and local receipts. The device commits the request before sending it. Retries reuse the exact ciphertext, including after a restart.
+Each enrolled device saves a [checkpoint](src/storage/sync/checkpoint.rs) in its SQLite database. It records the next relay position, previous authentication tag, last accepted snapshot and, while an upload is in flight, the encrypted batch and local receipts. The device commits the request before sending it. Retries reuse the exact ciphertext, including after a restart.
 
 After a restart, the device checks the reserved relay position. If the position is empty, the device retries the saved bytes. If those bytes are already there, it acknowledges only matching revisions and keeps newer edits pending. If another batch took that position, the client merges the latest local changes against the saved snapshot and the new relay history.
 
 The client commits the cursor, baseline, acknowledgements and any downloaded edits together. The [recovery tests](src/storage/tests/sync/recovery.rs) close the SQLite connection and discard the client before resuming from disk. Run them with `cargo test --locked --lib storage::tests::sync::recovery`.
 
-The checkpoint table exists only in simulator databases. Local todos and the baseline snapshot remain plaintext. The in-memory relay must retain its append-only history across client restarts. Neither app enables sync or changes its database schema.
+Only opening the engine creates the checkpoint table. Local todos and the baseline snapshot remain plaintext. The transport must retain the append-only history across client restarts.
 
 ## Checks
 

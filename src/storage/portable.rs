@@ -46,13 +46,14 @@ impl Store {
         PortableSnapshot::new(todos, outline, deleted)
     }
 
-    /// Install a validated baseline in an empty store. Existing drafts and
+    /// Install a validated baseline in an empty store before sync enrollment. Existing drafts and
     /// preferences stay local. Restored rows start at revision 1 with no edits
     /// pending upload. Callers with an open list can use refresh_if_changed.
     pub fn restore_portable_snapshot(&mut self, snapshot: PortableSnapshot) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(!super::sync::enrolled(&tx)?, "Sync owns this baseline.");
         let changed = Self::restore_in(&tx, snapshot)?;
         tx.commit()?;
         // PRAGMA data_version only observes commits from other connections.
