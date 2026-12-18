@@ -2,8 +2,7 @@
 //! handle cross the ABI. See ios/Todos/Todos.h for the ownership contract.
 use crate::{
     model::{
-        Deadline, List, OutlineRow, SearchResults, Subtask, Todo, TodoDraft, TodoView, Urgency,
-        excerpt,
+        Deadline, List, OutlineRow, SearchResults, Subtask, TodoDraft, TodoView, Urgency, excerpt,
     },
     storage::Store,
 };
@@ -28,7 +27,8 @@ struct Session {
 struct Request {
     // Foundation supplies local wall time, including the device's current zone.
     now: NaiveDateTime,
-    query: String,
+    query: Option<String>,
+    hit: Option<Uuid>,
     action: Action,
 }
 
@@ -50,6 +50,7 @@ enum Action {
     },
     Step {
         offset: isize,
+        visible: Option<std::collections::HashSet<Uuid>>,
     },
     MoveSelected {
         offset: isize,
@@ -63,6 +64,17 @@ enum Action {
         input: String,
     },
     Drafts {},
+    Edit {
+        id: Uuid,
+        revision: i64,
+    },
+    Validate {
+        draft: Box<TodoDraft>,
+    },
+    Subtask {
+        title: String,
+    },
+    Settings {},
     Protect {
         draft: Box<TodoDraft>,
     },
@@ -87,6 +99,8 @@ enum Action {
     Move {
         id: Uuid,
         to: Uuid,
+        below: bool,
+        strict: bool,
     },
     Transfer {
         id: Uuid,
@@ -96,11 +110,31 @@ enum Action {
 }
 
 #[derive(Serialize)]
+struct DraftStatus {
+    valid: bool,
+    conflict: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct Credit {
+    area: &'static str,
+    projects: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    poll_seconds: u64,
+    credits: Vec<Credit>,
+}
+
+#[derive(Serialize)]
 struct Due {
     input: String,
     label: String,
     preview: String,
     urgency: Urgency,
+    timed: bool,
 }
 
 impl Due {
@@ -111,6 +145,7 @@ impl Due {
             label,
             preview: due.preview(now).1,
             urgency,
+            timed: matches!(due, Deadline::At(_)),
         }
     }
 }
@@ -121,6 +156,7 @@ struct Row<'a> {
     parent: Option<Uuid>,
     depth: usize,
     completed_section: bool,
+    children_done: usize,
     subtasks: Vec<Subtask>,
     id: Uuid,
     revision: i64,
@@ -160,6 +196,7 @@ impl<'a> Row<'a> {
             depth: row.depth,
             parent: record.todo.parent,
             completed_section: row.completed_section,
+            children_done: row.children_done,
             subtasks: row
                 .children
                 .iter()
@@ -182,6 +219,9 @@ impl<'a> Row<'a> {
 struct Snapshot<'a> {
     view: TodoView,
     items: Vec<Row<'a>>,
+    open_count: usize,
+    completed_count: usize,
+    hit: Option<Uuid>,
     can_undo: bool,
     undo_reopens: Vec<Uuid>,
     selected: Option<Uuid>,
@@ -209,10 +249,12 @@ impl Session {
         let Request {
             now,
             mut query,
+            hit,
             action,
         } = request;
         let minute = now.with_second(0);
         let mut reveal = None;
+        let mut step = 0;
         match action {
             Action::Read {} => {
                 self.store.refresh_if_changed(&mut self.list)?;
@@ -223,13 +265,7 @@ impl Session {
                 }
             }
             Action::Add { view, title } => {
-                let title = title.trim();
-                anyhow::ensure!(!title.is_empty(), "Enter a title.");
-                let todo = Todo {
-                    title: title.into(),
-                    ..Todo::default()
-                };
-                let key = self.store.write_for(view, None, Some(&todo))?;
+                let (key, todo) = self.store.add_title(view, &title)?;
                 if view == self.store.view() {
                     self.list.apply(key, Some(todo));
                 }
@@ -243,24 +279,24 @@ impl Session {
             Action::Select { id } => {
                 self.index(id)?;
                 self.list.select_result(id);
-                query.clear();
+                query = None;
                 reveal = Some(id);
             }
-            Action::Step { offset } => {
-                self.list.step(offset);
+            Action::Step { offset, .. } if query.is_some() => step = offset,
+            Action::Step { offset, visible } => {
+                self.list.step_visible(offset, visible.as_ref());
                 reveal = self.list.selected_id();
             }
             Action::MoveSelected { offset } => {
                 if let Some(path) = self.list.step_path(offset) {
-                    let inverse = self.store.reorder(&path)?;
-                    self.list.apply_move(inverse, false);
+                    self.store.move_todo(&mut self.list, &path)?;
                     reveal = self.list.selected_id();
                 }
             }
             Action::ToggleCompleted {} => self.list.toggle_completed(),
             Action::PreviewOther {} => {
                 let preview = self.store.preview_other(&self.other_list)?;
-                return Self::snapshot(&preview, self.store.view().other(), "", None, now);
+                return Self::snapshot(&preview, self.store.view().other(), None, None, now);
             }
             Action::SwitchView { view } => {
                 reveal = self
@@ -269,13 +305,39 @@ impl Session {
                 if let Some(id) = reveal {
                     self.list.select_result(id);
                 }
-                query.clear();
+                query = None;
             }
             Action::Preview { input } => {
-                let due = Deadline::parse(&input, now)
-                    .map_err(anyhow::Error::msg)?
-                    .context("Enter a deadline.")?;
-                return Ok(serde_json::to_string(&Due::new(due, now))?);
+                let due = Deadline::parse(&input, now).map_err(anyhow::Error::msg)?;
+                return Ok(serde_json::to_string(&due.map(|due| Due::new(due, now)))?);
+            }
+            Action::Edit { id, revision } => {
+                let item = &self.list.items[self.index(id)?];
+                anyhow::ensure!(
+                    item.key.revision == revision,
+                    "This todo changed elsewhere."
+                );
+                return Ok(serde_json::to_string(&TodoDraft::edit(&self.list, item))?);
+            }
+            Action::Validate { draft } => {
+                return Ok(serde_json::to_string(&DraftStatus {
+                    valid: draft.validate(now).is_ok(),
+                    conflict: draft
+                        .conflicts(&self.list)
+                        .then_some(crate::model::CONFLICT),
+                })?);
+            }
+            Action::Subtask { title } => {
+                return Ok(serde_json::to_string(&Subtask::pending(&title))?);
+            }
+            Action::Settings {} => {
+                return Ok(serde_json::to_string(&Settings {
+                    poll_seconds: crate::POLL_SECONDS,
+                    credits: crate::CREDITS
+                        .iter()
+                        .map(|&(area, projects)| Credit { area, projects })
+                        .collect(),
+                })?);
             }
             Action::Drafts {} => {
                 let drafts = self.store.load_drafts(self.store.view())?;
@@ -300,18 +362,12 @@ impl Session {
             }
             Action::Toggle { id } => {
                 let i = self.index(id)?;
-                let mut todo = self.list.items[i].todo.clone();
-                todo.done = !todo.done;
-                let key = self
-                    .store
-                    .write(Some(self.list.items[i].key), Some(&todo))?;
-                self.list.apply(key, Some(todo));
+                self.store.toggle(&mut self.list, i, |_| {})?;
                 reveal = self.list.selected_id();
             }
             Action::Delete { id } => {
-                let key = self.list.items[self.index(id)?].key;
-                self.store
-                    .save_details(&mut self.list, Some(key), None, &[])?;
+                let i = self.index(id)?;
+                self.store.delete(&mut self.list, i)?;
                 reveal = self.list.selected_id();
             }
             Action::Nest { id, parent } => {
@@ -320,13 +376,32 @@ impl Session {
                 self.store.nest(&mut self.list, key, parent)?;
                 reveal = Some(id);
             }
-            Action::Move { id, to } => {
-                let path = self
-                    .list
-                    .move_path(self.index(id)?, self.index(to)?)
-                    .context("Move within the same section.")?;
-                let inverse = self.store.reorder(&path)?;
-                self.list.apply_move(inverse, false);
+            Action::Move {
+                id,
+                to,
+                below,
+                strict,
+            } => {
+                let (from, anchor) = (self.index(id)?, self.index(to)?);
+                let order = self.list.order();
+                // A direct row drop must target a sibling. A native reorder
+                // handle may pass over descendants to the nearest sibling.
+                let source = &self.list.items[from].todo;
+                let target = &self.list.items[anchor].todo;
+                if strict && !source.sibling_of(target)
+                    || self.list.in_completed(from) != self.list.in_completed(anchor)
+                {
+                    return Ok("null".into());
+                }
+                let path = order
+                    .iter()
+                    .position(|&i| i == anchor)
+                    .and_then(|i| self.list.drop_slot(&order, from, i + usize::from(below)))
+                    .and_then(|slot| self.list.move_path(from, slot));
+                let Some(path) = path else {
+                    return Ok("null".into());
+                };
+                self.store.move_todo(&mut self.list, &path)?;
             }
             Action::Transfer { id, to } => {
                 let key = self.list.items[self.index(id)?].key;
@@ -339,27 +414,29 @@ impl Session {
             }
         }
         self.last_minute = minute;
-        Self::snapshot(&self.list, self.store.view(), &query, reveal, now)
+        let results = query.map(|query| {
+            let mut results = SearchResults::new(&self.list, &query, hit);
+            results.step(step);
+            results
+        });
+        Self::snapshot(&self.list, self.store.view(), results, reveal, now)
     }
 
     fn snapshot(
         list: &List,
         view: TodoView,
-        query: &str,
+        results: Option<SearchResults>,
         reveal: Option<Uuid>,
         now: NaiveDateTime,
     ) -> Result<String> {
         let rows = list.outline();
         let mut items = Vec::new();
-        if query.trim().is_empty() {
-            items = rows
-                .into_iter()
-                .map(|row| Row::new(list, row, now))
-                .collect();
-        } else {
+        let hit = results.as_ref().and_then(SearchResults::selected_id);
+        let (open_count, completed_count);
+        if let Some(results) = results {
             let mut by_index: std::collections::HashMap<_, _> =
                 rows.into_iter().map(|r| (r.index, r)).collect();
-            for hit in SearchResults::new(list, query, None).hits {
+            for hit in results.hits {
                 let Some(row) = by_index.remove(&hit.index) else {
                     continue;
                 };
@@ -368,9 +445,21 @@ impl Session {
                 item.description_match = hit.description.map(|r| Snippet::new(item.description, r));
                 items.push(item);
             }
+            open_count = items.iter().filter(|item| !item.completed_section).count();
+            completed_count = items.len() - open_count;
+        } else {
+            items = rows
+                .into_iter()
+                .map(|row| Row::new(list, row, now))
+                .collect();
+            open_count = list.open_count();
+            completed_count = list.completed_count();
         }
         Ok(serde_json::to_string(&Snapshot {
             view,
+            hit,
+            open_count,
+            completed_count,
             items,
             can_undo: !list.history.is_empty(),
             undo_reopens: list.subtasks_reopened_by_undo(),
@@ -437,7 +526,7 @@ mod tests {
     use serde_json::{Value, json};
 
     fn send(session: &mut Session, now: &str, action: Value) -> Result<Value> {
-        let request = serde_json::from_value(json!({"now": now, "query": "", "action": action}))?;
+        let request = serde_json::from_value(json!({"now": now, "query": null, "action": action}))?;
         Ok(serde_json::from_str(&session.run(request)?)?)
     }
 

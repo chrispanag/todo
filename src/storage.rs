@@ -1,4 +1,4 @@
-use crate::model::{Key, List, Record, Subtask, Todo, TodoDraft, TodoView, Undo};
+use crate::model::{Key, List, Record, Subtask, Todo, TodoDraft, TodoView, Undo, trim_title};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -359,12 +359,14 @@ impl Store {
                     .context("This todo changed elsewhere.")
             })
             .transpose()?;
-        let title = draft.title.trim();
-        ensure!(!title.is_empty(), "Enter a title.");
+        let deadline = draft
+            .validate(now)
+            .map_err(|issue| anyhow::Error::msg(issue.message()))?;
+        let title = trim_title(&draft.title);
         let todo = Todo {
             title: title.into(),
             description: draft.description.trim().into(),
-            deadline: draft.preview(now).map_err(anyhow::Error::msg)?,
+            deadline,
             done: original.is_some_and(|row| row.todo.done),
             parent: original
                 .and_then(|row| row.todo.parent)
@@ -372,19 +374,12 @@ impl Store {
         };
         let mut children = draft.subtasks.clone();
         for child in &mut children {
-            child.title = child.title.trim().into();
+            child.title = trim_title(&child.title).into();
             if as_new {
                 child.id = None;
             }
         }
-        let pending = draft.new_subtask.trim();
-        if !pending.is_empty() {
-            children.push(Subtask {
-                id: None,
-                title: pending.into(),
-                done: false,
-            });
-        }
+        children.extend(Subtask::pending(&draft.new_subtask));
         self.commit_details(
             list,
             original.map(|row| row.key),
@@ -439,7 +434,7 @@ impl Store {
         let mut changes = vec![(key, value)];
         let mut retained = HashSet::new();
         for draft in subtasks {
-            let title = draft.title.trim();
+            let title = trim_title(&draft.title);
             ensure!(!title.is_empty(), "Enter a subtask title.");
             let existing = if let Some(id) = draft.id {
                 ensure!(retained.insert(id), "Duplicate subtask.");

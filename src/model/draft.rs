@@ -2,6 +2,42 @@ use super::{Deadline, List, Record, Subtask, Uuid};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 
+/// Treat invisible padding consistently across Foundation, GPUI and scripts.
+pub fn trim_title(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}')
+}
+
+impl Subtask {
+    pub fn pending(input: &str) -> Option<Self> {
+        let title = trim_title(input);
+        (!title.is_empty()).then(|| Self {
+            id: None,
+            title: title.into(),
+            done: false,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum DraftIssue {
+    Title,
+    Deadline(&'static str),
+    Subtask(usize),
+}
+
+impl DraftIssue {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Title => "Enter a title.",
+            Self::Deadline(message) => message,
+            Self::Subtask(_) => "Enter a subtask title.",
+        }
+    }
+}
+
+pub const CONFLICT: &str =
+    "This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.";
+
 /// Keep the revision and the checklist the user actually started editing.
 /// A reopened editor must not silently adopt a newer revision.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,6 +97,27 @@ impl TodoDraft {
         Deadline::parse(self.resolved.as_deref().unwrap_or(&self.deadline), now)
     }
 
+    pub fn conflicts(&self, list: &List) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|origin| origin.unchanged(list).is_none())
+    }
+
+    pub fn validate(&self, now: NaiveDateTime) -> Result<Option<Deadline>, DraftIssue> {
+        if trim_title(&self.title).is_empty() {
+            return Err(DraftIssue::Title);
+        }
+        let due = self.preview(now).map_err(DraftIssue::Deadline)?;
+        if let Some(i) = self
+            .subtasks
+            .iter()
+            .position(|s| trim_title(&s.title).is_empty())
+        {
+            return Err(DraftIssue::Subtask(i));
+        }
+        Ok(due)
+    }
+
     pub fn has_changes(&self, list: &List) -> bool {
         if let Some(origin) = &self.original {
             return origin.unchanged(list).is_none_or(|item| {
@@ -72,10 +129,10 @@ impl TodoDraft {
                     || !self.new_subtask.is_empty()
             });
         }
-        !self.title.trim().is_empty()
+        !trim_title(&self.title).is_empty()
             || !self.description.trim().is_empty()
             || !self.deadline.trim().is_empty()
             || !self.subtasks.is_empty()
-            || !self.new_subtask.trim().is_empty()
+            || !trim_title(&self.new_subtask).is_empty()
     }
 }

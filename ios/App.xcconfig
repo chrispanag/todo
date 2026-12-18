@@ -1,6 +1,7 @@
-PRODUCT_BUNDLE_IDENTIFIER = local.todolist.Todos
-MARKETING_VERSION = 0.1.0
-CURRENT_PROJECT_VERSION = 1
+// Override for physical smoke tests so Xcode leaves an existing installation alone.
+TODOS_APP_ID = local.todolist.Todos
+PRODUCT_BUNDLE_IDENTIFIER = $(TODOS_APP_ID)
+#include "../packaging/Version.xcconfig"
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
 INFOPLIST_FILE = Info.plist
 INFOPLIST_KEY_UILaunchScreen_Generation = YES

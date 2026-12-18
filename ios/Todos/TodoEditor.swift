@@ -39,14 +39,10 @@ struct TodoEditor: View {
 
     private enum Field { case title, description, deadline, subtask }
 
-    private var conflict: Bool { draft.conflicts(with: store.snapshot.items) }
-
-    private var valid: Bool {
-        !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && deadlineError == nil
-            && draft.subtasks.allSatisfy { !$0.value.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    }
-
     var body: some View {
+        let status = store.status(draft)
+        let valid = status.valid && deadlineError == nil
+        let conflict = status.conflict != nil
         NavigationStack {
             Form {
                 Section {
@@ -113,8 +109,8 @@ struct TodoEditor: View {
                 if draft.original?.parent != nil {
                     Toggle("Make top-level", isOn: $draft.promote)
                 }
-                if conflict {
-                    Text("This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.")
+                if let message = status.conflict {
+                    Text(message)
                         .foregroundStyle(.secondary)
                 }
                 if let error = store.saveError {
@@ -142,7 +138,7 @@ struct TodoEditor: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if conflict {
-                        Button("Save as new") { save() }.disabled(!valid)
+                        Button("Save as new") { save(asNew: true) }.disabled(!valid)
                     } else {
                         Button("Save") { save() }
                             .keyboardShortcut(.return, modifiers: .command)
@@ -230,9 +226,8 @@ struct TodoEditor: View {
     }
 
     private func addSubtask() {
-        let title = draft.newSubtask.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty {
-            draft.subtasks.append(Draft.Child(value: Subtask(title: title)))
+        if let item = store.subtask(draft.newSubtask) {
+            draft.subtasks.append(Draft.Child(value: item))
             draft.newSubtask = ""
         }
         focus = .subtask
@@ -266,7 +261,7 @@ struct TodoEditor: View {
         showPicker.toggle()
         guard showPicker else { return }
         let input = draft.resolved
-        timed = input?.contains(" ") == true
+        timed = preview?.timed == true
         date = DeadlinePicker.initialDate(input, timed: timed)
         applyPicker()
     }
@@ -286,8 +281,8 @@ struct TodoEditor: View {
         dismiss()
     }
 
-    private func save() {
-        guard valid, store.perform(.save(draft: draft, asNew: conflict)) else { return }
+    private func save(asNew: Bool = false) {
+        guard store.perform(.save(draft: draft, asNew: asNew)) else { return }
         finish(saved: true)
     }
 }

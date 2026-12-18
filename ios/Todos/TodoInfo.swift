@@ -20,6 +20,7 @@ struct TodoExport: FileDocument {
 }
 
 struct AboutTodos: View {
+    let credits: [Credit]
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -44,9 +45,9 @@ struct AboutTodos: View {
                 .listRowBackground(Color.clear)
                 Section("Acknowledgements") {
                     LabeledContent("Interface", value: "SwiftUI, UIKit")
-                    LabeledContent("Storage", value: "SQLite, rusqlite")
-                    LabeledContent("Dates and search", value: "Chrono, regex")
-                    LabeledContent("Core", value: "Rust, Serde, UUID, anyhow")
+                    ForEach(credits, id: \.area) { credit in
+                        LabeledContent(credit.area, value: credit.projects)
+                    }
                     LabeledContent("Icons", value: "SF Symbols")
                 }
             }

@@ -5,18 +5,10 @@ use std::sync::Arc;
 const ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/Todos.png"));
 const VERSION: &str = concat!(
     "Version ",
-    env!("TODOS_VERSION"),
+    env!("CARGO_PKG_VERSION"),
     "   ·   Build ",
     env!("TODOS_BUILD")
 );
-const CREDITS: &[(&str, &str)] = &[
-    ("Interface", "GPUI, GPUI Component"),
-    ("Storage", "SQLite, rusqlite"),
-    ("Dates and search", "Chrono, regex"),
-    ("Core", "Rust, Serde, UUID, anyhow"),
-    ("Icons", "Lucide, Feather"),
-];
-
 struct About {
     focus: FocusHandle,
     icon: Arc<Image>,
@@ -119,15 +111,21 @@ impl Render for About {
                             .mb(px(3.))
                             .child("Acknowledgements"),
                     )
-                    .children(CREDITS.iter().map(|&(area, projects)| {
-                        row()
-                            .id(area)
-                            .role(Role::Label)
-                            .aria_label(format!("{area}, {projects}"))
-                            .justify_between()
-                            .child(div().text_color(c.quiet).child(area))
-                            .child(projects)
-                    })),
+                    .children(
+                        [("Interface", "GPUI, GPUI Component")]
+                            .into_iter()
+                            .chain(todolist::CREDITS.iter().copied())
+                            .chain([("Icons", "Lucide, Feather")])
+                            .map(|(area, projects)| {
+                                row()
+                                    .id(area)
+                                    .role(Role::Label)
+                                    .aria_label(format!("{area}, {projects}"))
+                                    .justify_between()
+                                    .child(div().text_color(c.quiet).child(area))
+                                    .child(projects)
+                            }),
+                    ),
             )
     }
 }

@@ -166,7 +166,13 @@ Use a Mac with a recent stable Rust toolchain and Xcode. GPUI compiles Metal sha
 open target/release/Todos.app
 ```
 
-The Mac build reads the version and build number from [packaging/Info.plist](packaging/Info.plist). The About window and Dock use the same icon artwork, rendered with Swift and AppKit. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from that artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
+Both apps use [packaging/Version.xcconfig](packaging/Version.xcconfig) for release metadata. Cargo checks that the marketing version matches the package version in Cargo.toml. The About window and Dock use the same icon artwork, rendered with Swift and AppKit. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from that artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
+
+## Shared code
+
+The Mac window calls the Rust library directly. On iOS, [TodoStore.swift](ios/Todos/TodoStore.swift) sends typed commands through [the Rust bridge](src/ios.rs). Both use the same [commands](src/commands.rs), [model](src/model.rs) and [SQLite store](src/storage.rs). Keep validation, conflict detection, selection and ordering rules in Rust. Each interface owns its controls, focus, gestures, animations and layout. The phone sends visible row IDs when its compact outline hides steps.
+
+[Contract.swift](ios/Todos/Contract.swift) is generated from the Rust model and bridge declarations. After changing a wire type, run `UPDATE_SWIFT=1 cargo test --locked --test swift` and commit the regenerated file. The generator assumes camelCase field names and action names. The regular test suite checks the generated file, and `./ios/test-store.sh` exercises the actual Swift and Rust encoders with temporary data.
 
 ## Checks
 
