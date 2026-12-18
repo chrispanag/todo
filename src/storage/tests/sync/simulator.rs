@@ -47,7 +47,7 @@ pub(super) struct Device {
 
 impl Device {
     pub fn pair() -> Result<(Self, Self, Relay)> {
-        let key = BatchKey::generate()?;
+        let key = BatchKey::from_key(&crate::pairing::SyncKey::generate()?);
         Ok((Self::new(key.clone())?, Self::new(key)?, Relay::default()))
     }
 
@@ -283,5 +283,25 @@ fn install(store: &Store, tx: &Transaction<'_>, merged: &State, remote: &State) 
         "UPDATE change_tracking SET outline_pending=?1",
         [snapshot.outline() != remote.outline],
     )?;
+    Ok(())
+}
+
+#[test]
+fn paired_keys_exchange_encrypted_changes_both_ways() -> Result<()> {
+    use crate::pairing::{SyncKey, unwrap_invitation, wrap};
+    let mac_key = SyncKey::generate()?;
+    let invite = wrap(&mac_key, 1000)?;
+    let phone_key = unwrap_invitation(&invite.qr, &invite.code, 1001)?;
+    let mut phone = Device::new(BatchKey::from_key(&phone_key))?;
+    let mut mac = Device::new(BatchKey::from_key(&mac_key))?;
+    let mut relay = Relay::default();
+    mac.store.add_title(TodoView::Personal, "From Mac")?;
+    phone.store.add_title(TodoView::Work, "From phone")?;
+    super::converge(&mut mac, &mut phone, &mut relay)?;
+    assert_eq!(phone.store.load()?[0].todo.title, "From Mac");
+    assert_eq!(
+        mac.store.read_view(TodoView::Work)?[0].todo.title,
+        "From phone"
+    );
     Ok(())
 }

@@ -1,0 +1,181 @@
+//! Offline key transfer. Only the wrapped key goes into the QR code. The
+//! separate random code is shown after the sender hides the QR image.
+mod keychain;
+
+use anyhow::{Result, anyhow, ensure};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+const PREFIX: &str = "todos-pair-v1.";
+const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const LIFETIME: u64 = 300;
+const INVALID: &str = "Check the QR code and the 12 characters on your Mac.";
+const SERVICE: &str = "local.todolist.Todos.sync.v1";
+
+#[derive(Clone)]
+pub(crate) struct SyncKey(Zeroizing<[u8; 32]>);
+
+impl SyncKey {
+    pub(crate) fn generate() -> Result<Self> {
+        let mut bytes = Zeroizing::new([0; 32]);
+        random(&mut *bytes)?;
+        Ok(Self(bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cipher(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new((&*self.0).into())
+    }
+}
+
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+fn random(bytes: &mut [u8]) -> Result<()> {
+    getrandom::fill(bytes).map_err(|_| anyhow!("Could not generate secure random bytes."))
+}
+
+fn wrapping_cipher(code: &[u8], salt: &[u8]) -> Result<XChaCha20Poly1305> {
+    let params = Params::new(19 * 1024, 2, 1, Some(32)).expect("fixed Argon2id parameters");
+    let mut key = Zeroizing::new([0; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(code, salt, &mut *key)
+        .map_err(|_| anyhow!("Could not derive the pairing key."))?;
+    Ok(XChaCha20Poly1305::new((&*key).into()))
+}
+
+fn aad(created: u64) -> Vec<u8> {
+    [PREFIX.as_bytes(), &created.to_be_bytes()].concat()
+}
+
+pub struct Invitation {
+    pub qr: String,
+    pub code: Zeroizing<String>,
+    pub expires: u64,
+}
+
+pub(crate) fn wrap(key: &SyncKey, created: u64) -> Result<Invitation> {
+    let mut symbols = Zeroizing::new([0u8; 12]);
+    random(&mut *symbols)?;
+    for v in symbols.iter_mut() {
+        *v = ALPHABET[usize::from(*v & 31)];
+    }
+    let mut salt = [0; 16];
+    let mut nonce = XNonce::default();
+    random(&mut salt)?;
+    random(&mut nonce)?;
+    let cipher = wrapping_cipher(symbols.as_slice(), &salt)?;
+    let sealed = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: key.0.as_slice(),
+                aad: &aad(created),
+            },
+        )
+        .map_err(|_| anyhow!("Could not encrypt the pairing invitation."))?;
+    let data = [&created.to_be_bytes()[..], &salt, &nonce, &sealed].concat();
+    let mut code = Zeroizing::new(String::with_capacity(14));
+    for (i, &v) in symbols.iter().enumerate() {
+        if i == 4 || i == 8 {
+            code.push(' ');
+        }
+        code.push(char::from(v));
+    }
+    Ok(Invitation {
+        qr: format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(data)),
+        code,
+        expires: created + LIFETIME,
+    })
+}
+
+pub(crate) fn unwrap_invitation(qr: &str, code: &str, time: u64) -> Result<SyncKey> {
+    // v1 = creation time (8), salt (16), nonce (24), wrapped key + tag (48).
+    ensure!(qr.len() == PREFIX.len() + 128 && code.len() <= 32, INVALID);
+    let data = URL_SAFE_NO_PAD
+        .decode(qr.strip_prefix(PREFIX).ok_or_else(|| anyhow!(INVALID))?)
+        .map_err(|_| anyhow!(INVALID))?;
+    ensure!(data.len() == 96, INVALID);
+    let created = u64::from_be_bytes(data[..8].try_into()?);
+    ensure!(
+        created <= time.saturating_add(30) && time < created.saturating_add(LIFETIME),
+        "Pairing invitation expired or clocks differ. Generate a new QR code."
+    );
+    let code = Zeroizing::new(
+        code.bytes()
+            .filter(|b| !matches!(b, b' ' | b'-'))
+            .map(|b| b.to_ascii_uppercase())
+            .collect::<Vec<_>>(),
+    );
+    ensure!(
+        code.len() == 12 && code.iter().all(|v| ALPHABET.contains(v)),
+        INVALID
+    );
+    let cipher = wrapping_cipher(&code, &data[8..24])?;
+    let bytes = Zeroizing::new(
+        cipher
+            .decrypt(
+                &XNonce::try_from(&data[24..48])?,
+                Payload {
+                    msg: &data[48..],
+                    aad: &aad(created),
+                },
+            )
+            .map_err(|_| anyhow!(INVALID))?,
+    );
+    Ok(SyncKey(Zeroizing::new(bytes.as_slice().try_into()?)))
+}
+
+pub fn has_key() -> Result<bool> {
+    Ok(keychain::read(SERVICE)?.is_some())
+}
+
+pub fn invite() -> Result<Invitation> {
+    let key = match keychain::read(SERVICE)? {
+        Some(key) => key,
+        None => {
+            let key = SyncKey::generate()?;
+            keychain::store(SERVICE, &key)?;
+            key
+        }
+    };
+    wrap(&key, now()?)
+}
+
+pub fn accept(qr: &str, code: &str) -> Result<()> {
+    let key = unwrap_invitation(qr, code, now()?)?;
+    keychain::store(SERVICE, &key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_wrong_code_expiry_future_time_and_modified_invitation() -> Result<()> {
+        let key = SyncKey::generate()?;
+        let i = wrap(&key, 1000)?;
+        assert_eq!(i.qr.len(), 142);
+        let mut wrong = i.code.to_string();
+        wrong.replace_range(0..1, if wrong.starts_with('A') { "B" } else { "A" });
+        assert!(unwrap_invitation(&i.qr, &wrong, 1001).is_err());
+        assert!(unwrap_invitation(&i.qr, &i.code, i.expires).is_err());
+        assert!(unwrap_invitation(&i.qr, &i.code, 969).is_err());
+        assert!(unwrap_invitation("todos-pair-v1.!", &i.code, 1001).is_err());
+        assert!(unwrap_invitation(&i.qr.replace("v1.", "v2."), &i.code, 1001).is_err());
+        let mut bytes = URL_SAFE_NO_PAD.decode(&i.qr[PREFIX.len()..])?;
+        bytes[7] ^= 1;
+        let tampered = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
+        assert!(unwrap_invitation(&tampered, &i.code, 1001).is_err());
+        let recovered = unwrap_invitation(&i.qr, &i.code.to_lowercase().replace(' ', ""), 1001)?;
+        assert!(recovered.0 == key.0);
+        Ok(())
+    }
+}

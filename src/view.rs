@@ -1,12 +1,14 @@
 mod about;
 mod find;
 mod motion;
+mod pairing;
 mod reorder;
 mod subtasks;
 
 pub(crate) use about::show_about;
 pub(crate) use find::Find;
 pub(crate) use motion::Motion;
+pub(crate) use pairing::show_pairing;
 pub(crate) use reorder::DragHold;
 
 use super::*;

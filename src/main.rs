@@ -24,6 +24,7 @@ actions!(
     todos,
     [
         AboutTodos,
+        PairDevice,
         Quit,
         Close,
         NewTodo,
@@ -147,6 +148,7 @@ fn setup_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", Close, None),
         KeyBinding::new("escape", Close, Some("AboutTodos")),
+        KeyBinding::new("escape", Close, Some("PairDevice")),
         KeyBinding::new("cmd-n", NewTodo, list),
         KeyBinding::new("cmd-f", input::Search, list),
         KeyBinding::new("enter", EditTodo, list),
@@ -166,10 +168,12 @@ fn setup_shortcuts(cx: &mut App) {
         KeyBinding::new("cmd-r", Retry, Some("LoadError")),
     ]);
     cx.on_action(|_: &AboutTodos, cx| cx.defer(view::show_about));
+    cx.on_action(|_: &PairDevice, cx| cx.defer(view::show_pairing));
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([
         Menu::new("Todos").items([
             MenuItem::action("About Todos", AboutTodos),
+            MenuItem::action("Pair iPhone or iPad…", PairDevice),
             MenuItem::separator(),
             MenuItem::action("Quit Todos", Quit),
         ]),

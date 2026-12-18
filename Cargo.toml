@@ -9,25 +9,31 @@ ios = []
 
 [dependencies]
 anyhow = "1"
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+base64 = "0.22"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 chrono = { version = "0.4", features = ["serde"] }
+core-foundation = "0.10"
+getrandom = "0.4"
 regex = "1"
 rusqlite = { version = "0.44.0", features = ["bundled", "uuid"] }
+security-framework-sys = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+png = "0.18"
+qrcode = { version = "0.14", default-features = false }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 gpui-component = "1.0.0"
 gpui-kit-assets = "1.0.0"
 
 [dev-dependencies]
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
-getrandom = "0.4"
 syn = { version = "2", features = ["full"] }
 tempfile = "3"
-zeroize = "1"
 
 [profile.dev]
 debug = 0

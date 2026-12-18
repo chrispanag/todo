@@ -290,7 +290,7 @@ struct StoreTests {
 
     @MainActor private static func checkSharedRules(in folder: URL) throws {
         let store = TodoStore(folder: folder)
-        precondition(store.settings?.credits.count == 3 && store.settings?.pollSeconds == 2)
+        precondition(store.settings?.credits.count == 4 && store.settings?.pollSeconds == 2)
         let empty = " \u{200B}\t"
         precondition(!store.status(Draft(title: empty)).valid)
         precondition(!store.perform(.save(draft: Draft(title: empty))))

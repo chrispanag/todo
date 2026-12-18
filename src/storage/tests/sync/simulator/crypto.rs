@@ -1,9 +1,10 @@
 //! A paired set of clients shares a fresh key for one append-only history.
 //! The relay gets only version || nonce || ciphertext || authentication tag.
 use super::Change;
+use crate::pairing::SyncKey;
 use anyhow::{Result, anyhow, ensure};
 use chacha20poly1305::{
-    KeyInit, XChaCha20Poly1305, XNonce,
+    XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
 use zeroize::Zeroizing;
@@ -34,10 +35,8 @@ impl Position {
 pub(super) struct BatchKey(XChaCha20Poly1305);
 
 impl BatchKey {
-    pub fn generate() -> Result<Self> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *key).map_err(|_| anyhow!("sync key generation failed"))?;
-        Ok(Self(XChaCha20Poly1305::new((&*key).into())))
+    pub fn from_key(key: &SyncKey) -> Self {
+        Self(key.cipher())
     }
 
     pub fn seal(&self, at: Position, changes: &[Change]) -> Result<Vec<u8>> {
