@@ -5,6 +5,7 @@ use tempfile::tempdir;
 
 mod changes;
 mod portable;
+mod sync;
 
 fn todo(title: &str) -> Todo {
     Todo {
