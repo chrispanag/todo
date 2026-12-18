@@ -8,6 +8,16 @@ if ! command -v cargo >/dev/null; then
     exit 1
 fi
 
+case "${TODOS_CLOUDKIT:-Off}" in
+    Off) ;;
+    Development|Production)
+        if [ -z "${TODOS_CONTAINER:-}" ] || [ -z "${DEVELOPMENT_TEAM:-}" ] || [ -z "${CODE_SIGN_ENTITLEMENTS:-}" ]; then
+            echo "error: CloudKit requires a team, container and entitlements. See packaging/CloudKit.xcconfig." >&2
+            exit 1
+        fi ;;
+    *) echo "error: TODOS_CLOUDKIT must be Off, Development or Production." >&2; exit 1 ;;
+esac
+
 case "$PLATFORM_NAME" in
     iphoneos) triple=aarch64-apple-ios ;;
     iphonesimulator) triple=aarch64-apple-ios-sim ;;

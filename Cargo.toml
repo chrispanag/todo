@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
-ios = []
+ios = ["dep:pollster"]
 
 [dependencies]
 anyhow = "1"
@@ -18,7 +18,8 @@ core-foundation = "0.10"
 futures-channel = "0.3"
 getrandom = "0.4"
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSObject", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSArray", "NSData", "NSEnumerator", "NSObject", "NSString"] }
+pollster = { version = "0.4", optional = true }
 regex = "1"
 rusqlite = { version = "0.44.0", features = ["bundled", "uuid"] }
 security-framework-sys = "2"

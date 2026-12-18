@@ -1,5 +1,21 @@
-// Override for physical smoke tests so Xcode leaves an existing installation alone.
-TODOS_APP_ID = local.todolist.Todos
+#include "../packaging/CloudKit.xcconfig"
+#include? "../packaging/CloudKit.local.xcconfig"
+
+// Keep the existing Personal Team and app ID for local builds.
+TODOS_TEAM_Off = RU2VJW7UJ7
+TODOS_TEAM_Development = $(TODOS_CLOUDKIT_TEAM)
+TODOS_TEAM_Production = $(TODOS_CLOUDKIT_TEAM)
+DEVELOPMENT_TEAM = $(TODOS_TEAM_$(TODOS_CLOUDKIT))
+TODOS_ID_Off = local.todolist.Todos
+TODOS_ID_Development = $(TODOS_IOS_ID)
+TODOS_ID_Production = $(TODOS_IOS_ID)
+TODOS_APP_ID = $(TODOS_ID_$(TODOS_CLOUDKIT))
+TODOS_ENTITLEMENTS_Development = ../packaging/CloudKit.entitlements
+TODOS_ENTITLEMENTS_Production = ../packaging/CloudKit.entitlements
+CODE_SIGN_ENTITLEMENTS = $(TODOS_ENTITLEMENTS_$(TODOS_CLOUDKIT))
+TODOS_RUNTIME_YES = $(TODOS_CLOUDKIT)
+TODOS_RUNTIME_NO = Off
+TODOS_RUNTIME = $(TODOS_RUNTIME_$(CODE_SIGNING_ALLOWED))
 PRODUCT_BUNDLE_IDENTIFIER = $(TODOS_APP_ID)
 #include "../packaging/Version.xcconfig"
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

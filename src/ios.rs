@@ -475,6 +475,30 @@ fn string(value: String) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn todos_sync_mode() -> i32 {
+    use crate::cloudkit::{Environment, manual};
+    match manual::environment() {
+        None => 0,
+        Some(Environment::Development) => 1,
+        Some(Environment::Production) => 2,
+    }
+}
+
+// Swift dispatches this onto a background queue with no UI session handle.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn todos_sync_now(folder: *const c_char) -> *mut c_char {
+    let Ok(folder) = unsafe { CStr::from_ptr(folder) }.to_str() else {
+        return string("Invalid todo folder.".into());
+    };
+    match pollster::block_on(crate::cloudkit::manual::run(|| {
+        Store::open(Path::new(folder))
+    })) {
+        Ok(_) => ptr::null_mut(),
+        Err(error) => string(error.to_string()),
+    }
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn todos_pair_status() -> i32 {
     crate::pairing::has_key().map(i32::from).unwrap_or(-1)
 }

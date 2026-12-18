@@ -12,3 +12,8 @@ void todos_close(TodosSession * _Nonnull session);
 char * _Nullable todos_pair(const char * _Nonnull qr, const char * _Nonnull code);
 // 1 when a sync key is present, 0 when absent, -1 if Keychain is unavailable.
 int todos_pair_status(void);
+
+// 0 for local builds, 1 for CloudKit development, 2 for production.
+int todos_sync_mode(void);
+// Blocking. Call on a background queue and release any error with todos_free.
+char * _Nullable todos_sync_now(const char * _Nonnull folder);

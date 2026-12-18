@@ -36,7 +36,17 @@ fn data_dir() -> PathBuf {
         .unwrap_or_else(|| {
             env::home_dir()
                 .expect("No home directory")
-                .join("Library/Application Support/Todos")
+                .join("Library/Application Support")
+                .join(
+                    if matches!(
+                        crate::cloudkit::manual::environment(),
+                        Some(crate::cloudkit::Environment::Development)
+                    ) {
+                        "Todos Development"
+                    } else {
+                        "Todos"
+                    },
+                )
         })
 }
 

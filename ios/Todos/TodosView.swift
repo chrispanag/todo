@@ -131,6 +131,8 @@ struct TodosView: View {
     @State private var showingOptions = false
     @State private var showAbout = false
     @State private var pairing = false
+    @State private var confirmSync = false
+    @State private var syncResult: String?
     @State private var exportDocument: TodoExport?
     @State private var exporting = false
     @State private var exportError: String?
@@ -234,6 +236,24 @@ struct TodosView: View {
             } message: { Text(store.saveError ?? "") }
         }
         .sheet(isPresented: $pairing) { PairMac() }
+        .alert("Sync both lists with iCloud?", isPresented: $confirmSync) {
+            Button("Cancel", role: .cancel) {}
+            Button("Sync Now") {
+                Task {
+                    let failure = await store.syncNow()
+                    syncResult = failure ?? "Sync complete."
+                }
+            }
+        } message: {
+            Text(TodoCommands.syncMode == 1
+                ? "This merges your encrypted test lists in the development container. Use the same iCloud account on both devices."
+                : "This merges Personal and Work, including deletions, with your encrypted iCloud history. Use the same iCloud account on both devices.")
+        }
+        .alert("iCloud Sync", isPresented: Binding(
+            get: { syncResult != nil }, set: { if !$0 { syncResult = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(syncResult ?? "") }
         .sheet(isPresented: $showAbout) { AboutTodos(credits: store.settings?.credits ?? []) }
         .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json,
                       defaultFilename: store.snapshot.view.rawValue) { result in
@@ -617,6 +637,13 @@ struct TodosView: View {
             }
             Divider()
             option("Pair with Mac", systemImage: "qrcode.viewfinder") { pairing = true }
+            if store.syncAvailable {
+                Divider()
+                option(store.syncing ? "Syncing…" : "Sync Now…", systemImage: "arrow.triangle.2.circlepath.icloud") {
+                    confirmSync = true
+                }
+                .disabled(store.syncing)
+            }
             Divider()
             option("About Todos", systemImage: "info.circle") { showAbout = true }
         }

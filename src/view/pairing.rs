@@ -147,7 +147,7 @@ impl Render for Pairing {
         let (heading, detail, action) = match &self.step {
             Step::Start => (
                 "Set up a sync key",
-                "Generate or reuse a key in your Mac’s Keychain. Pair only in private. Your todos won’t transfer yet.",
+                "Generate or reuse a key in your Mac’s Keychain. Pair only in private. Pairing alone won’t transfer todos.",
                 "Generate QR Code",
             ),
             Step::Waiting => (

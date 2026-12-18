@@ -1,10 +1,10 @@
 # Todos for macOS and iOS
 
-Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each device keeps its own lists. There is no automatic transfer or sync between devices.
+Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each device keeps its own lists. The default builds are local only. Builds configured for [CloudKit](#configure-cloudkit) support manual end-to-end encrypted sync.
 
 ## Pair an iPhone or iPad with a Mac
 
-Pairing saves a shared key for future encrypted sync. Both devices keep their existing lists. Pair in private and only with a device you trust.
+Pairing saves a shared key for encrypted sync. Both devices keep their existing lists. Pair in private and only with a device you trust.
 
 1. On Mac, choose **Todos → Pair iPhone or iPad… → Generate QR Code**. Todos creates a random 256-bit sync key in Keychain the first time and reuses it on subsequent invitations.
 2. On the iPhone or iPad, open **More options → Pair with Mac → Scan QR Code**. Allow camera access and scan the Mac screen with Todos.
@@ -151,7 +151,7 @@ Todos stores both lists locally in `~/Library/Application Support/Todos/todos.sq
 
 Each change commits in its own SQLite transaction. Other instances on this Mac can add todos concurrently. The window checks for changes every two seconds and when it regains focus. If a todo changes elsewhere while you're editing it, choose **Save as new** to keep your draft as a separate todo, or press **Esc** to see the latest list. Undo skips todos changed by another writer.
 
-Keep the database on a local disk with its `-wal` and `-shm` files. Cloud sync isn't enabled. Each todo has a UUID and a revision. The database records pending content, deletions and changes to the outline in the same transaction as the edit.
+Keep the database on a local disk with its `-wal` and `-shm` files. Pairing and local edits never initiate a cloud sync. Each todo has a UUID and a revision. The database records pending content, deletions and changes to the outline in the same transaction as the edit.
 
 ### Scripts and JSON export
 
@@ -181,6 +181,49 @@ open target/release/Todos.app
 
 Both apps use [packaging/Version.xcconfig](packaging/Version.xcconfig) for release metadata. Cargo checks that the marketing version matches the package version in Cargo.toml. The About window and Dock use the same icon artwork, rendered with Swift and AppKit. Run `swift packaging/icon.swift --ios` to regenerate the iOS app icon from that artwork. The bundled Lucide icons on Mac are covered by [their license](packaging/LICENSE-LUCIDE).
 
+## Configure CloudKit
+
+[CloudKit.xcconfig](packaging/CloudKit.xcconfig) defaults to `Off`. Local iOS builds keep the existing Personal Team and app ID. The Mac bundle uses ad hoc signing. Both hide **Sync Now**. The [shared entitlements](packaging/CloudKit.entitlements) are only applied to CloudKit builds.
+
+### Development setup
+
+1. After enrolling in the Apple Developer Program, register two explicit app IDs and associate both with the **same** [CloudKit container](https://developer.apple.com/documentation/xcode/configuring-icloud-services). The suggested identifiers below are placeholders. Verify their availability before registering anything.
+2. Save your actual values in `packaging/CloudKit.local.xcconfig`, which Git ignores. The Mac packager and Xcode both read this file. Use plain assignments without quotes or variable substitutions.
+
+```xcconfig
+TODOS_CLOUDKIT = Development
+TODOS_CLOUDKIT_TEAM = YOURTEAMID
+TODOS_IOS_ID = com.chrispanag.todos
+TODOS_MAC_ID = com.chrispanag.todos.mac
+TODOS_CONTAINER = iCloud.com.chrispanag.todos
+```
+
+3. In Xcode, sign in with the enrolled team and build the **Todos** scheme for the iPhone. Check the resolved team and bundle ID under **Signing & Capabilities**. Use a development profile with CloudKit access for the selected container.
+4. Install the matching Mac development certificate and private key. Download the Mac development provisioning profile and run the following from the repository root.
+
+```sh
+export TODOS_MAC_PROFILE="$HOME/Downloads/Todos.provisionprofile"
+./packaging/bundle.sh
+open target/release/Development/Todos.app
+```
+
+The [Mac signing helper](packaging/cloudkit.py) checks the profile, selects a matching local identity and embeds the [profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) in the app. Keep profiles and credentials outside the repository. Run the signed bundle for CloudKit. The standalone Cargo executable stays local.
+
+### First exchange
+
+Use the same iCloud account and environment on both devices. Development builds use a separate `Todos Development` directory and Keychain service. Leave `TODOLIST_DATA_DIR` unset for this test because it overrides the Mac data directory. Pair the two development builds with each other, even if the local builds were already paired.
+
+1. Add a sample Personal todo on the Mac and a Work todo on the iPhone.
+2. Choose **Todos → Sync Now…** on the Mac, then **More options → Sync Now…** on the iPhone, then sync the Mac once more. Both lists should agree.
+3. Edit the same title offline on both devices, reconnect and repeat. Check that the first title stays on the original and the competing edit appears once as a conflict copy.
+4. Inspect the private development database in [CloudKit Console](https://icloud.developer.apple.com/). Expect only the [head and encrypted batches](#native-cloudkit-transport). Retry a sync without edits and check that the head stays unchanged.
+
+Each confirmation runs one pass for both lists. An interruption leaves pending work for the next manual sync. There is no background polling of iCloud. To return to local builds set `TODOS_CLOUDKIT = Off` and rebuild. This leaves the separate development database in place.
+
+### Production
+
+Keep production disabled until the development exchange works. Deploy both record types and all fields, including the asset field, in CloudKit Console. Use `TODOS_CLOUDKIT = Production` and matching production signing on both platforms. This setting is independent of Debug and Release. Production uses the ordinary data directory and pairing service in each app. A new iOS bundle ID has its own app container. There is no automatic migration from the Personal Team app. Keep the existing app and its data until you have a backup.
+
 ## Shared code
 
 The Mac window calls the Rust library directly. On iOS, [TodoStore.swift](ios/Todos/TodoStore.swift) sends typed commands through [the Rust bridge](src/ios.rs). Both use the same [commands](src/commands.rs), [model](src/model.rs) and [SQLite store](src/storage.rs). Keep validation, conflict detection, selection and ordering rules in Rust. Each interface owns its controls, focus, gestures, animations and layout. The phone sends visible row IDs when its compact outline hides steps.
@@ -205,7 +248,7 @@ Opening a database upgrades it to [schema version 5](src/changes.sql). The migra
 
 ### Shared sync engine
 
-The [Rust engine](src/storage/sync.rs) owns encryption, merging, retries and acknowledgements. Both apps build the native CloudKit adapter. Neither app starts a sync worker yet. Pairing alone never contacts iCloud.
+The [Rust engine](src/storage/sync.rs) owns encryption, merging, retries and acknowledgements. Both apps use the same [manual sync worker](src/cloudkit/manual.rs). Pairing alone never contacts iCloud.
 
 After the user opts in and pairs the devices, open one worker per database on a background thread. Give it a dedicated connection and a stable history identifier that includes the authenticated account, container and zone.
 
@@ -243,7 +286,7 @@ The adapter reads up to 16 consecutive IDs in each page. It rejects missing batc
 
 Run `cargo test --locked --lib cloudkit` to exercise native operations with a [test database](src/cloudkit/Fake.m), including an encrypted exchange between two SQLite stores. These tests use no iCloud account.
 
-Live sync still needs [CloudKit signing and entitlements](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app) for both apps, a shared container, and an opt-in worker. Supply the environment matching the signed build. The environment argument scopes the local checkpoint and cannot switch Apple's server environment. The default ad hoc Mac bundle and unsigned simulator builds are for local use. Test with a development container before deploying both record types to production.
+The [signing configuration](#configure-cloudkit) supplies the environment and container. The Rust environment argument scopes the local checkpoint and cannot switch Apple’s server environment.
 
 ### Two-device sync simulator
 
@@ -290,6 +333,7 @@ Only opening the engine creates the checkpoint table. Local todos and the baseli
 ## Checks
 
 ```sh
+python3 -B packaging/test_cloudkit.py
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked

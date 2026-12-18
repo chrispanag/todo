@@ -79,7 +79,10 @@ private final class Session: Sendable {
 }
 
 struct TodoCommands {
-    static let directory = URL.applicationSupportDirectory.appending(path: "Todos")
+    static let syncMode = todos_sync_mode()
+    static let directory = URL.applicationSupportDirectory.appending(
+        path: syncMode == 1 ? "Todos Development" : "Todos"
+    )
     let folder: URL
 
     init(folder: URL = directory) { self.folder = folder }
@@ -128,6 +131,29 @@ final class TodoStore {
     init(folder: URL = TodoCommands.directory) {
         self.folder = folder
         open()
+    }
+
+    private(set) var syncing = false
+    var syncAvailable: Bool { TodoCommands.syncMode != 0 && folder == TodoCommands.directory }
+
+    func syncNow() async -> String? {
+        guard syncAvailable, !syncing, session != nil else { return "Sync unavailable." }
+        syncing = true
+        defer { syncing = false }
+        let path = folder.path
+        let error: String? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let error = todos_sync_now(path) {
+                    defer { todos_free(error) }
+                    continuation.resume(returning: String(cString: error))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        // A pull may have committed even if the subsequent upload failed.
+        perform(.poll)
+        return error
     }
 
     func export() throws -> Data {

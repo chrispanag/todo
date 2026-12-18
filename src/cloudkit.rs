@@ -1,5 +1,7 @@
 //! Native Apple transport for the shared sync engine. Construct it only after
 //! opt-in, in an app signed for the specified iCloud container and environment.
+pub mod manual;
+
 use crate::sync::{AppendOutcome, Page, Transport};
 use anyhow::{Context, Result, bail, ensure};
 use block2::{DynBlock, RcBlock};

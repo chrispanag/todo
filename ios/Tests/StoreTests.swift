@@ -36,7 +36,13 @@ struct StoreTests {
         let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
 
+        precondition(todos_sync_mode() == 0)
+        guard let error = todos_sync_now(folder.path) else { fatalError("Unsigned sync succeeded") }
+        precondition(String(cString: error).contains("not configured"))
+        todos_free(error)
+        precondition(!FileManager.default.fileExists(atPath: folder.path))
         let store = TodoStore(folder: folder)
+        precondition(!store.syncAvailable)
         precondition(store.loadError == nil && store.snapshot.items.isEmpty)
         let quick = Draft(title: " Buy coffee ", quick: true)
         precondition(store.protect(quick))
