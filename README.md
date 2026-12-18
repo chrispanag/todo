@@ -190,6 +190,20 @@ Reading leaves the queue intact. Keep each receipt local and pass only successfu
 
 Opening a database upgrades it to [schema version 5](src/changes.sql). The migration keeps pending revisions and includes the outline once if any entries were waiting. Older builds reject the upgraded database. Use a separate `TODOLIST_DATA_DIR` to test different builds side by side.
 
+### Two-device sync simulator
+
+Run the [sync scenarios](src/storage/tests/sync.rs) without opening either app.
+
+```sh
+cargo test --locked --lib storage::tests::sync
+```
+
+The [test harness](src/storage/tests/sync/simulator.rs) gives the phone and Mac separate temporary SQLite databases. Each sends its pending changes as a single batch and keeps the receipts local. An in-memory relay accepts batches in order. Retrying the same bytes at the same position is safe. A different batch at that position requires a pull first.
+
+The clients merge independent edits and put concurrent additions in relay order. Different edits to the same todo, deletion versus editing, and incompatible outline changes pause the pull and preserve the local queue. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
+
+This runs only in tests. Batches are plaintext and stay in memory. The relay, client cursors, last synced state and in-flight requests last only for the test. Reopening SQLite exercises durable local edits while the simulated client remains alive.
+
 ## Checks
 
 ```sh

@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 /// Creation, editing and undoing a deletion all send the current value
 /// under the same UUID. Repeated writes collapse into a single change.
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
     Upsert(PortableTodo),
