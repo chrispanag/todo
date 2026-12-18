@@ -1,8 +1,8 @@
-use crate::model::{Key, List, Record, Subtask, Todo, TodoView, Undo};
+use crate::model::{Key, List, Record, Subtask, Todo, TodoDraft, TodoView, Undo};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
@@ -17,6 +17,9 @@ pub struct Store {
     data_version: i64,
     view: TodoView,
     last_transfer: Option<Uuid>,
+    // Compare against the last body this window read or wrote. A stale
+    // window must never replace or clear another window's newer input.
+    known_drafts: HashMap<(TodoView, bool), String>,
 }
 
 fn data_dir() -> PathBuf {
@@ -77,12 +80,12 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
         let schema_version =
             |db: &Connection| db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        if schema_version(&db)? != 3 {
+        if schema_version(&db)? != 4 {
             // Another process may have created the schema while we waited for the lock.
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version = schema_version(&tx)?;
             ensure!(
-                (0..=3).contains(&version),
+                (0..=4).contains(&version),
                 "Unsupported Todos database version {version}."
             );
             if version == 0 {
@@ -93,6 +96,9 @@ impl Store {
             }
             if version < 3 {
                 tx.execute_batch(include_str!("subtasks.sql"))?;
+            }
+            if version < 4 {
+                tx.execute_batch(include_str!("drafts.sql"))?;
             }
             tx.commit()?;
         }
@@ -109,11 +115,68 @@ impl Store {
             data_version: 0,
             view,
             last_transfer: None,
+            known_drafts: HashMap::new(),
         })
     }
 
     pub fn view(&self) -> TodoView {
         self.view
+    }
+
+    pub fn load_drafts(&mut self, view: TodoView) -> Result<Vec<TodoDraft>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT editing, body FROM drafts WHERE view_name=?1 ORDER BY editing DESC")?;
+        let mut rows = stmt.query([view.name()])?;
+        let mut drafts = Vec::new();
+        self.known_drafts.retain(|&(v, _), _| v != view);
+        while let Some(row) = rows.next()? {
+            let editing: bool = row.get(0)?;
+            let body: String = row.get(1)?;
+            let draft: TodoDraft = serde_json::from_str(&body)?;
+            ensure!(draft.original.is_some() == editing, "Invalid draft.");
+            self.known_drafts.insert((view, editing), body);
+            drafts.push(draft);
+        }
+        Ok(drafts)
+    }
+
+    pub fn protect_draft(&mut self, list: &List, draft: &TodoDraft) -> Result<()> {
+        let editing = draft.original.is_some();
+        if !draft.has_changes(list) {
+            return self.discard_draft(editing);
+        }
+        let body = serde_json::to_string(draft)?;
+        let slot = (self.view, editing);
+        let changed = if let Some(previous) = self.known_drafts.get(&slot) {
+            if previous == &body {
+                return Ok(());
+            }
+            self.db.execute(
+                "UPDATE drafts SET body=?3 WHERE view_name=?1 AND editing=?2 AND body=?4",
+                params![self.view.name(), editing, body, previous],
+            )?
+        } else {
+            self.db.execute(
+                "INSERT INTO drafts VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                params![self.view.name(), editing, body],
+            )?
+        };
+        ensure!(
+            changed == 1,
+            "Another window changed this draft. Save before closing."
+        );
+        self.known_drafts.insert(slot, body);
+        Ok(())
+    }
+
+    pub fn discard_draft(&mut self, editing: bool) -> Result<()> {
+        let slot = (self.view, editing);
+        if let Some(body) = self.known_drafts.get(&slot) {
+            clear_draft(&self.db, self.view, editing, body)?;
+            self.known_drafts.remove(&slot);
+        }
+        Ok(())
     }
 
     /// Refresh the destination before exposing it. A failed read or preference
@@ -257,7 +320,59 @@ impl Store {
         Ok(())
     }
 
-    /// Save a draft and its direct children together. Removing a link in
+    pub fn save_draft(
+        &mut self,
+        list: &mut List,
+        draft: &TodoDraft,
+        as_new: bool,
+        now: chrono::NaiveDateTime,
+    ) -> Result<()> {
+        let original = draft
+            .original
+            .as_ref()
+            .filter(|_| !as_new)
+            .map(|origin| {
+                origin
+                    .unchanged(list)
+                    .context("This todo changed elsewhere.")
+            })
+            .transpose()?;
+        let title = draft.title.trim();
+        ensure!(!title.is_empty(), "Enter a title.");
+        let todo = Todo {
+            title: title.into(),
+            description: draft.description.trim().into(),
+            deadline: draft.preview(now).map_err(anyhow::Error::msg)?,
+            done: original.is_some_and(|row| row.todo.done),
+            parent: original
+                .and_then(|row| row.todo.parent)
+                .filter(|_| !draft.promote),
+        };
+        let mut children = draft.subtasks.clone();
+        for child in &mut children {
+            child.title = child.title.trim().into();
+            if as_new {
+                child.id = None;
+            }
+        }
+        let pending = draft.new_subtask.trim();
+        if !pending.is_empty() {
+            children.push(Subtask {
+                id: None,
+                title: pending.into(),
+                done: false,
+            });
+        }
+        self.commit_details(
+            list,
+            original.map(|row| row.key),
+            Some(todo),
+            &children,
+            Some(draft.original.is_some()),
+        )
+    }
+
+    /// Save a todo and its direct children together. Removing a link in
     /// Details promotes the child. Deleting a todo lifts children one level.
     pub fn save_details(
         &mut self,
@@ -265,6 +380,17 @@ impl Store {
         expected: Option<Key>,
         value: Option<Todo>,
         subtasks: &[Subtask],
+    ) -> Result<()> {
+        self.commit_details(list, expected, value, subtasks, None)
+    }
+
+    fn commit_details(
+        &mut self,
+        list: &mut List,
+        expected: Option<Key>,
+        value: Option<Todo>,
+        subtasks: &[Subtask],
+        draft: Option<bool>,
     ) -> Result<()> {
         let original = expected
             .map(|key| {
@@ -278,6 +404,9 @@ impl Store {
             .map(|r| list.subtasks(r.key.id))
             .unwrap_or_default();
         if original.map(|r| &r.todo) == value.as_ref() && previous == subtasks {
+            if let Some(editing) = draft {
+                self.discard_draft(editing)?;
+            }
             return Ok(());
         }
         let tx = self
@@ -327,7 +456,16 @@ impl Store {
             changes.push((saved, Some(todo)));
         }
         check_hierarchy(&tx)?;
+        // A crash cannot leave both the saved todo and its recovery copy.
+        if let Some(editing) = draft
+            && let Some(body) = self.known_drafts.get(&(self.view, editing))
+        {
+            clear_draft(&tx, self.view, editing, body)?;
+        }
         tx.commit()?;
+        if let Some(editing) = draft {
+            self.known_drafts.remove(&(self.view, editing));
+        }
         list.apply_batch(changes);
         Ok(())
     }
@@ -507,6 +645,14 @@ impl Store {
         writer.flush()?;
         Ok(())
     }
+}
+
+fn clear_draft(db: &Connection, view: TodoView, editing: bool, body: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM drafts WHERE view_name=?1 AND editing=?2 AND body=?3",
+        params![view.name(), editing, body],
+    )?;
+    Ok(())
 }
 
 // A foreign key alone would allow tombstones, parents in the other list

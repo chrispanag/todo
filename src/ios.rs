@@ -1,10 +1,10 @@
 //! Swift owns one session on the main actor. Only UTF-8 strings and an opaque
 //! handle cross the ABI. See ios/Todos/Todos.h for the ownership contract.
 use crate::{
-    model::{Deadline, List, OutlineRow, SearchResults, Subtask, Todo, TodoView, Urgency},
+    model::{Deadline, List, OutlineRow, SearchResults, Subtask, TodoDraft, TodoView, Urgency},
     storage::Store,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,13 +39,17 @@ enum Action {
     Preview {
         input: String,
     },
+    Drafts {},
+    Protect {
+        draft: Box<TodoDraft>,
+    },
+    Discard {
+        editing: bool,
+    },
     Save {
-        id: Option<Uuid>,
-        title: String,
-        description: String,
-        deadline: Option<String>,
-        subtasks: Option<Vec<Subtask>>,
-        promote: Option<bool>,
+        draft: Box<TodoDraft>,
+        #[serde(rename = "asNew")]
+        as_new: bool,
     },
     Nest {
         id: Uuid,
@@ -96,6 +100,7 @@ struct Row<'a> {
     completed_section: bool,
     subtasks: Vec<Subtask>,
     id: Uuid,
+    revision: i64,
     title: &'a str,
     description: &'a str,
     done: bool,
@@ -115,6 +120,7 @@ impl<'a> Row<'a> {
                 .map(|&i| Subtask::from(&list.items[i]))
                 .collect(),
             id: record.key.id,
+            revision: record.key.revision,
             title: &record.todo.title,
             description: &record.todo.description,
             done: record.todo.done,
@@ -153,16 +159,6 @@ impl Session {
         self.list.index(id).context("This todo no longer exists.")
     }
 
-    fn write(&mut self, index: Option<usize>, value: Option<Todo>) -> Result<()> {
-        let original = index.map(|i| &self.list.items[i]);
-        if original.map(|r| &r.todo) == value.as_ref() {
-            return Ok(());
-        }
-        let key = self.store.write(original.map(|r| r.key), value.as_ref())?;
-        self.list.apply(key, value);
-        Ok(())
-    }
-
     fn run(&mut self, request: Request) -> Result<String> {
         let Request {
             now,
@@ -184,43 +180,35 @@ impl Session {
                     .context("Enter a deadline.")?;
                 return Ok(serde_json::to_string(&Due::new(due, now))?);
             }
-            Action::Save {
-                id,
-                title,
-                description,
-                deadline,
-                subtasks,
-                promote,
-            } => {
-                let index = id.map(|id| self.index(id)).transpose()?;
-                let title = title.trim().to_owned();
-                ensure!(!title.is_empty(), "Enter a title.");
-                // The editor sends the fixed preview, never a relative phrase.
-                let due = Deadline::parse(deadline.as_deref().unwrap_or(""), now)
-                    .map_err(anyhow::Error::msg)?;
-                let todo = Todo {
-                    parent: index
-                        .and_then(|i| self.list.items[i].todo.parent)
-                        .filter(|_| !promote.unwrap_or(false)),
-                    title,
-                    description: description.trim().to_owned(),
-                    deadline: due,
-                    done: index.is_some_and(|i| self.list.items[i].todo.done),
-                };
-                let key = index.map(|i| self.list.items[i].key);
-                if let Some(subtasks) = subtasks {
-                    self.store
-                        .save_details(&mut self.list, key, Some(todo), &subtasks)?;
-                } else {
-                    self.write(index, Some(todo))?;
-                }
-                reveal = id.or_else(|| self.list.selected_id());
+            Action::Drafts {} => {
+                let drafts = self.store.load_drafts(self.store.view())?;
+                return Ok(serde_json::to_string(&drafts)?);
+            }
+            Action::Protect { draft } => {
+                self.store.protect_draft(&self.list, &draft)?;
+                return Ok("true".into());
+            }
+            Action::Discard { editing } => {
+                self.store.discard_draft(editing)?;
+                return Ok("true".into());
+            }
+            Action::Save { draft, as_new } => {
+                self.store.save_draft(&mut self.list, &draft, as_new, now)?;
+                reveal = draft
+                    .original
+                    .as_ref()
+                    .filter(|_| !as_new)
+                    .map(|r| r.id)
+                    .or_else(|| self.list.selected_id());
             }
             Action::Toggle { id } => {
                 let i = self.index(id)?;
                 let mut todo = self.list.items[i].todo.clone();
                 todo.done = !todo.done;
-                self.write(Some(i), Some(todo))?;
+                let key = self
+                    .store
+                    .write(Some(self.list.items[i].key), Some(&todo))?;
+                self.list.apply(key, Some(todo));
             }
             Action::Delete { id } => {
                 let key = self.list.items[self.index(id)?].key;
@@ -343,15 +331,33 @@ mod tests {
             before,
             json!({"preview": {"input": "tomorrow"}}),
         )?;
-        let mut save = json!({"save": {
-            "title": "Call home", "description": "", "deadline": preview["input"]
-        }});
-        let saved = send(&mut session, after, save.clone())?;
+        let draft = TodoDraft {
+            title: "Call home".into(),
+            deadline: "tomorrow".into(),
+            resolved: Some(preview["input"].as_str().unwrap().into()),
+            ..TodoDraft::default()
+        };
+        send(&mut session, before, json!({"protect": {"draft": draft}}))?;
+        drop(session);
+        let mut session = Session::open(folder.path())?;
+        let restored = send(&mut session, after, json!({"drafts": {}}))?;
+        let saved = send(
+            &mut session,
+            after,
+            json!({"save": {
+                "draft": restored[0], "asNew": false
+            }}),
+        )?;
+        assert_eq!(send(&mut session, after, json!({"drafts": {}}))?, json!([]));
         let row = &saved["items"][0];
         assert_eq!(row["deadline"]["input"], "2027-01-01");
         assert_eq!(row["deadline"]["label"], "Today");
-        save["save"]["id"] = row["id"].clone();
-        send(&mut session, after, save)?;
+        let edit = TodoDraft::edit(&session.list, &session.list.items[0]);
+        send(
+            &mut session,
+            after,
+            json!({"save": {"draft": edit, "asNew": false}}),
+        )?;
         let undone = send(&mut session, after, json!({"undo": {}}))?;
         assert_eq!(undone["items"], json!([]));
         assert_eq!(undone["canUndo"], false);

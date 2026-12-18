@@ -117,45 +117,41 @@ impl Motion {
             .opacity(0.35 + t * 0.65)
     }
 
-    pub(crate) fn written(
-        &mut self,
-        list: &List,
-        scroll: &ScrollHandle,
-        key: Key,
-        value: Option<&Todo>,
-        cx: &App,
-    ) {
-        let id = key.id;
+    pub(crate) fn animate_add(&mut self, id: Uuid, cx: &App) {
+        if !cx.reduce_motion() {
+            self.cues.push(Cue {
+                id,
+                effect: Effect::Add,
+                start: cx.background_executor().now(),
+            });
+        }
+    }
+
+    pub(crate) fn toggled(&mut self, list: &List, scroll: &ScrollHandle, i: usize, cx: &App) {
+        let item = &list.items[i];
+        let id = item.key.id;
         self.cues.retain(|cue| cue.id != id);
-        if cx.reduce_motion() {
+        // Checked subtasks stay in place under their parent.
+        if cx.reduce_motion() || item.todo.parent.is_some() {
             return;
         }
-        let Some(todo) = value else { return };
-        if todo.parent.is_some() {
-            // Checked subtasks stay in place under their parent.
+        if item.todo.done {
+            self.animate_add(id, cx);
             return;
         }
-        let effect = match list.index(id) {
-            None => Effect::Add,
-            Some(i) if list.items[i].todo.done == todo.done => return,
-            Some(_) if !todo.done => Effect::Add,
-            Some(i) => {
-                let position = self
-                    .open_rows(list)
-                    .take_while(|row| row.index != i)
-                    .count();
-                let height = scroll
-                    .bounds_for_item(position)
-                    .map_or(px(45.), |b| b.size.height);
-                Effect::Check {
-                    height,
-                    selected: list.selected == Some(i),
-                }
-            }
-        };
+        let position = self
+            .open_rows(list)
+            .take_while(|row| row.index != i)
+            .count();
+        let height = scroll
+            .bounds_for_item(position)
+            .map_or(px(45.), |b| b.size.height);
         self.cues.push(Cue {
             id,
-            effect,
+            effect: Effect::Check {
+                height,
+                selected: list.selected == Some(i),
+            },
             start: cx.background_executor().now(),
         });
     }

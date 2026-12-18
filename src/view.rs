@@ -353,7 +353,7 @@ impl Todos {
             content
                 .capture_action(cx.listener(|this, action: &input::Enter, window, cx| {
                     cx.stop_propagation();
-                    this.save_draft(!action.secondary, window, cx);
+                    this.save_draft(!action.secondary, false, window, cx);
                 }))
                 .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
                     cx.stop_propagation();
@@ -528,9 +528,9 @@ impl Todos {
                         .gap(px(6.))
                         .child("Add and close")
                         .child(key("⌘ ↵", c))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.save_draft(false, window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_draft(false, false, window, cx)
+                        })),
                 )
             })
             .when(!has_title && !self.list.history.is_empty(), |s| {
@@ -593,9 +593,9 @@ impl Todos {
                     .child("↵")
                     .when(!has_title, |s| s.opacity(0.45).cursor_default())
                     .when(has_title, |s| {
-                        s.on_click(
-                            cx.listener(|this, _, window, cx| this.save_draft(true, window, cx)),
-                        )
+                        s.on_click(cx.listener(|this, _, window, cx| {
+                            this.save_draft(true, false, window, cx)
+                        }))
                     }),
             )
     }
@@ -967,10 +967,7 @@ impl Todos {
             });
         if valid {
             save = save.on_click(cx.listener(move |this, _, window, cx| {
-                if conflict {
-                    this.draft.as_mut().unwrap().original = None;
-                }
-                this.save_draft(false, window, cx);
+                this.save_draft(false, conflict, window, cx);
             }));
         } else {
             save = save.opacity(0.45).cursor_default();
@@ -995,7 +992,7 @@ impl Todos {
                 {
                     draft.new_child.read(cx).focus_handle(cx).focus(window, cx);
                 } else {
-                    this.save_draft(false, window, cx);
+                    this.save_draft(false, false, window, cx);
                 }
             }))
             .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
@@ -1029,10 +1026,7 @@ impl Todos {
                                 "New todo"
                             })
                             .when(
-                                draft
-                                    .original
-                                    .as_ref()
-                                    .is_some_and(|r| r.todo.parent.is_some()),
+                                draft.original.as_ref().is_some_and(|r| r.parent.is_some()),
                                 |s| {
                                     s.child(
                                         row()
@@ -1058,7 +1052,7 @@ impl Todos {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let draft = this.draft.as_mut().unwrap();
                                                 draft.promote = !draft.promote;
-                                                cx.notify();
+                                                this.protect_draft(cx);
                                             })),
                                     )
                                 },
@@ -1190,7 +1184,7 @@ impl Render for Todos {
                     .items_center()
                     .key_context("LoadError")
                     .track_focus(&self.focus)
-                    .on_action(cx.listener(|this, _: &Retry, _, cx| this.reload(cx)))
+                    .on_action(cx.listener(|this, _: &Retry, window, cx| this.reload(window, cx)))
                     .child(icon(IconName::CircleAlert, 30., c.late))
                     .child("Couldn't read your todos")
                     .child(
@@ -1203,11 +1197,17 @@ impl Render for Todos {
                         primary("retry")
                             .aria_label("Retry loading todos")
                             .child("Retry  ⌘R")
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             );
         }
-        let error = if self.draft_changed() {
+        let error = if let Some(message) = self
+            .draft
+            .as_ref()
+            .and_then(|d| d.protection_error.as_deref())
+        {
+            Some(message)
+        } else if self.draft_changed() {
             Some(
                 "This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.",
             )

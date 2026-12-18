@@ -1,8 +1,10 @@
 mod deadline_input;
+mod draft;
 mod outline;
 mod search;
-pub use outline::{OutlineRow, Subtask};
 
+pub use draft::{DraftOrigin, TodoDraft};
+pub use outline::{OutlineRow, Subtask};
 pub use search::SearchResults;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
@@ -10,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TodoView {
     #[default]
     Personal,

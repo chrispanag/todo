@@ -124,6 +124,202 @@ fn v2_migration_keeps_work_todos_and_preferences() -> Result<()> {
 }
 
 #[test]
+fn v3_migration_and_relaunch_keep_drafts_separate_from_saved_data() -> Result<()> {
+    let dir = tempdir()?;
+    let db = Connection::open(dir.path().join("todos.sqlite3"))?;
+    db.execute_batch(include_str!("../schema.sql"))?;
+    db.execute_batch(include_str!("../views.sql"))?;
+    db.execute_batch(include_str!("../subtasks.sql"))?;
+    let id = Uuid::new_v4();
+    db.execute(
+        "INSERT INTO todos(id, revision, title, description, done) VALUES (?1, 7, 'Trip', '', 0)",
+        [id],
+    )?;
+    drop(db);
+
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::new(store.load()?);
+    let mut other = List::default();
+    let quick = TodoDraft {
+        quick: true,
+        title: "  Αγορά καφέ ☕️ ".into(),
+        ..TodoDraft::default()
+    };
+    store.protect_draft(&list, &quick)?;
+    let mut edit = TodoDraft::edit(&list, &list.items[0]);
+    edit.title.clear();
+    edit.description = " First line\nSecond line ".into();
+    edit.deadline = "tomor".into();
+    edit.subtasks.push(Subtask {
+        done: true,
+        ..subtask("Pack")
+    });
+    edit.new_subtask = " Book hotel ".into();
+    store.protect_draft(&list, &edit)?;
+    assert!(list.history.is_empty());
+    store.switch_view(TodoView::Work, &mut list, &mut other)?;
+    let work = TodoDraft {
+        description: "Notes without a title".into(),
+        ..TodoDraft::default()
+    };
+    store.protect_draft(&list, &work)?;
+    drop(store);
+
+    let mut store = Store::open(dir.path())?;
+    assert_eq!(store.view(), TodoView::Work);
+    assert!(store.load()?.is_empty());
+    assert_eq!(store.load_drafts(TodoView::Work)?, [work]);
+    store.discard_draft(false)?;
+    store.switch_view(TodoView::Personal, &mut list, &mut other)?;
+    assert_eq!(
+        store.load_drafts(TodoView::Personal)?,
+        [edit.clone(), quick.clone()]
+    );
+    assert_eq!(list.open_count(), 1);
+    assert!(
+        crate::model::SearchResults::new(&list, "Second line", None)
+            .hits
+            .is_empty()
+    );
+    assert_eq!(pending(&store, id), 7);
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM pending_changes", [], |r| r
+                .get::<_, i64>(0))?,
+        1
+    );
+    let mut export = Vec::new();
+    store.export(&mut export)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&export)?,
+        serde_json::json!([todo("Trip")])
+    );
+
+    let now = "2026-12-16T12:00:00".parse()?;
+    assert!(store.save_draft(&mut list, &edit, false, now).is_err());
+    edit.title = "Holiday".into();
+    assert!(store.save_draft(&mut list, &edit, false, now).is_err());
+    edit.deadline.clear();
+    store.save_draft(&mut list, &edit, false, now)?;
+    assert_eq!(list.items[0].key.id, id);
+    assert_eq!(list.items[0].todo.description, "First line\nSecond line");
+    assert!(list.items[1].todo.done);
+    assert_eq!(list.items[2].todo.title, "Book hotel");
+    assert_eq!(list.history.len(), 1);
+    store.undo(&mut list)?;
+    assert_eq!(list.items[0].todo, todo("Trip"));
+    let mut reopened = Store::open(dir.path())?;
+    assert_eq!(reopened.load_drafts(TodoView::Personal)?, [quick]);
+    assert!(reopened.load_drafts(TodoView::Work)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn draft_cleanup_and_publication_are_atomic_even_on_failure() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    let now = "2026-12-16T12:00:00".parse()?;
+    let draft = TodoDraft {
+        title: "Trip".into(),
+        quick: true,
+        ..TodoDraft::default()
+    };
+    store.protect_draft(&list, &draft)?;
+    store.db.execute_batch(
+        "CREATE TEMP TRIGGER fail BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+    )?;
+    assert!(store.save_draft(&mut list, &draft, false, now).is_err());
+    assert!(list.history.is_empty() && list.items.is_empty());
+    drop(store);
+
+    let mut store = Store::open(dir.path())?;
+    assert!(store.load()?.is_empty());
+    let restored = store.load_drafts(store.view())?;
+    assert_eq!(restored[0], draft);
+    store.save_draft(&mut list, &restored[0], false, now)?;
+    assert_eq!(list.items.len(), 1);
+    assert!(store.load_drafts(store.view())?.is_empty());
+    store.protect_draft(&list, &draft)?;
+    store.protect_draft(&list, &TodoDraft::default())?;
+    let original = TodoDraft::edit(&list, &list.items[0]);
+    let mut edit = original.clone();
+    edit.title.push(' ');
+    store.protect_draft(&list, &edit)?;
+    store.save_draft(&mut list, &edit, false, now)?;
+    assert_eq!(list.history.len(), 1);
+    assert!(store.load_drafts(store.view())?.is_empty());
+    edit.title.clear();
+    store.protect_draft(&list, &edit)?;
+    store.protect_draft(&list, &original)?;
+    assert!(
+        Store::open(dir.path())?
+            .load_drafts(store.view())?
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recovered_edit_cannot_overwrite_a_changed_checklist() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::default();
+    store.save_details(&mut list, None, Some(todo("Trip")), &[subtask("Pack")])?;
+    let mut draft = TodoDraft::edit(&list, &list.items[0]);
+    draft.subtasks[0].title = "Pack bags".into();
+    store.protect_draft(&list, &draft)?;
+    let child = &list.items[1];
+    store.write(
+        Some(child.key),
+        Some(&Todo {
+            done: true,
+            ..child.todo.clone()
+        }),
+    )?;
+    drop(store);
+
+    let mut store = Store::open(dir.path())?;
+    let mut list = List::new(store.load()?);
+    let draft = store.load_drafts(store.view())?.remove(0);
+    let now = "2026-12-16T12:00:00".parse()?;
+    assert!(store.save_draft(&mut list, &draft, false, now).is_err());
+    assert_eq!(store.load_drafts(store.view())?[0], draft);
+    store.save_draft(&mut list, &draft, true, now)?;
+    assert!(list.items[1].todo.done);
+    assert_eq!(list.items[1].todo.title, "Pack");
+    assert_eq!(list.items[3].todo.title, "Pack bags");
+    assert_eq!(list.items[3].todo.parent, Some(list.items[2].key.id));
+    assert!(store.load_drafts(store.view())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_stale_window_cannot_replace_or_discard_newer_input() -> Result<()> {
+    let dir = tempdir()?;
+    let mut first = Store::open(dir.path())?;
+    let mut second = Store::open(dir.path())?;
+    let list = List::default();
+    let mut draft = TodoDraft {
+        title: "Buy".into(),
+        ..TodoDraft::default()
+    };
+    first.protect_draft(&list, &draft)?;
+    second.load_drafts(second.view())?;
+    draft.title = "Buy coffee".into();
+    first.protect_draft(&list, &draft)?;
+    let other = TodoDraft {
+        title: "Buy milk".into(),
+        ..TodoDraft::default()
+    };
+    assert!(second.protect_draft(&list, &other).is_err());
+    second.discard_draft(false)?;
+    assert_eq!(first.load_drafts(first.view())?, [draft]);
+    Ok(())
+}
+
+#[test]
 fn switching_isolates_writes_moves_exports_and_history_across_refreshes() -> Result<()> {
     let dir = tempdir()?;
     let mut store = Store::open(dir.path())?;

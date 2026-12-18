@@ -18,6 +18,74 @@ final class TodosUITests: XCTestCase {
         add(attachment)
     }
 
+    func testDraftsSurviveRelaunchUntilSavedOrCancelled() {
+        let app = launch()
+        let title = app.textFields["Todo title"]
+        app.buttons["New todo"].tap()
+        title.typeText("Buy coffee")
+        app.buttons["Work"].tap()
+        app.buttons["New todo"].tap()
+        title.typeText("Trip")
+        app.buttons["Details"].tap()
+        let subtask = app.textFields["Add a subtask"]
+        XCTAssertTrue(subtask.waitForExistence(timeout: 4))
+        subtask.tap()
+        subtask.typeText("Pack\n")
+        subtask.typeText("Book hotel")
+        let deadline = app.textFields["Tomorrow at 9am"]
+        deadline.tap()
+        deadline.typeText("tomor")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(deadline.waitForExistence(timeout: 6))
+        XCTAssertEqual(deadline.value as? String, "tomor")
+        XCTAssertFalse(app.buttons["Save"].isEnabled)
+        XCTAssertEqual(title.value as? String, "Trip")
+        XCTAssertEqual(app.textFields["Subtask title"].value as? String, "Pack")
+        XCTAssertEqual(subtask.value as? String, "Book hotel")
+        app.buttons["Tomorrow"].tap()
+        app.buttons["Save"].tap()
+        XCTAssertTrue(app.buttons["Complete Book hotel"].waitForExistence(timeout: 4))
+        app.buttons["Personal"].tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 3))
+        XCTAssertEqual(title.value as? String, "Buy coffee")
+        app.buttons["Cancel"].tap()
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["New todo"].waitForExistence(timeout: 6))
+        XCTAssertFalse(title.exists)
+        app.buttons["Work"].tap()
+        XCTAssertTrue(app.buttons["Complete Trip"].waitForExistence(timeout: 3))
+        XCTAssertFalse(title.exists)
+    }
+
+    func testUnfinishedEditAndQuickAddRecoverIndependently() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        title.typeText("Coffee\n")
+        title.typeText("Tickets")
+        app.buttons["Coffee"].tap()
+        let notes = app.descendants(matching: .any)["todoDescription"].firstMatch
+        XCTAssertTrue(notes.waitForExistence(timeout: 4))
+        notes.tap()
+        notes.typeText("Milk and sugar")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(notes.waitForExistence(timeout: 6))
+        XCTAssertEqual(notes.value as? String, "Milk and sugar")
+        app.navigationBars["Edit todo"].buttons["Cancel"].tap()
+        XCTAssertTrue(notes.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Coffee"].waitForExistence(timeout: 4))
+        XCTAssertEqual(title.value as? String, "Tickets")
+        app.buttons["Add & close"].tap()
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(app.buttons["Complete Tickets"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["Coffee"].exists)
+        XCTAssertFalse(title.exists)
+    }
+
     func testPersonalAndWorkKeepSeparateListsAndDrafts() {
         let app = launch()
         let personal = app.buttons["Personal"]

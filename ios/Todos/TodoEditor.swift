@@ -1,43 +1,21 @@
 import SwiftUI
 
-struct Draft: Identifiable {
-    let id = UUID()
-    let original: Todo?
-    var title: String
-    var description: String
-    var deadline: String
-    var resolved: Deadline?
-    var promote = false
-    var subtasks: [Child]
-    var newSubtask = ""
-
-    struct Child: Identifiable {
-        let id = UUID()
-        var value: Subtask
-    }
-
-    init(original: Todo? = nil, title: String = "") {
-        self.original = original
-        self.title = original?.title ?? title
-        description = original?.description ?? ""
-        deadline = original?.deadline?.input ?? ""
-        resolved = original?.deadline
-        subtasks = original?.subtasks.map { Child(value: $0) } ?? []
-    }
-}
-
 struct TodoEditor: View {
     let store: TodoStore
     @State var draft: Draft
-    let onSave: () -> Void
+    let onFinish: () -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focus: Field?
+    @State private var preview: Deadline?
     @State private var deadlineError: String?
+    @State private var finished = false
     @State private var showPicker = false
     @State private var date = Date()
     @State private var timed = false
 
     private enum Field { case title, description, deadline, subtask }
+
+    private var conflict: Bool { draft.conflicts(with: store.snapshot.items) }
 
     private var valid: Bool {
         !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && deadlineError == nil
@@ -61,11 +39,14 @@ struct TodoEditor: View {
                 }
                 Section("Deadline") {
                     HStack {
-                        TextField("Tomorrow at 9am", text: $draft.deadline)
+                        TextField("Tomorrow at 9am", text: Binding(
+                            get: { draft.deadline },
+                            set: { draft.deadline = $0; resolve($0) }
+                        ))
                             .focused($focus, equals: .deadline)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
-                            .onSubmit { if valid { save() } }
+                            .onSubmit { if valid && !conflict { save() } }
                         if !draft.deadline.isEmpty {
                             Button {
                                 setDeadline("")
@@ -95,7 +76,7 @@ struct TodoEditor: View {
                         Label(deadlineError, systemImage: "exclamationmark.circle")
                             .foregroundStyle(.red)
                             .font(.footnote)
-                    } else if let due = draft.resolved {
+                    } else if let due = preview {
                         Label(due.preview, systemImage: "calendar.badge.checkmark")
                             .foregroundStyle(due.color)
                             .font(.footnote.weight(.medium))
@@ -103,6 +84,10 @@ struct TodoEditor: View {
                 }
                 if draft.original?.parent != nil {
                     Toggle("Make top-level", isOn: $draft.promote)
+                }
+                if conflict {
+                    Text("This todo changed elsewhere. Save your draft as a new todo or cancel to see the latest list.")
+                        .foregroundStyle(.secondary)
                 }
                 if let error = store.saveError {
                     Text(error).foregroundStyle(.red)
@@ -113,23 +98,29 @@ struct TodoEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        store.saveError = nil
-                        dismiss()
+                        if store.discard(editing: draft.original != nil) { finish() }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save() }
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(!valid)
+                    if conflict {
+                        Button("Save as new") { save() }.disabled(!valid)
+                    } else {
+                        Button("Save") { save() }
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .disabled(!valid)
+                    }
                 }
             }
             .onAppear {
+                resolve(draft.resolved ?? draft.deadline)
                 if draft.original == nil { focus = draft.title.isEmpty ? .title : .description }
             }
             .onChange(of: focus) { _, field in
                 if field == .deadline { showPicker = false }
             }
-            .onChange(of: draft.deadline) { _, input in resolve(input) }
+            .onChange(of: draft) { _, value in
+                if !finished { store.protect(value) }
+            }
             .onChange(of: date) { _, _ in applyPicker() }
             .onChange(of: timed) { _, _ in applyPicker() }
         }
@@ -187,9 +178,11 @@ struct TodoEditor: View {
 
     private func resolve(_ input: String) {
         do {
-            draft.resolved = try store.preview(input)
+            preview = try store.preview(input)
+            draft.resolved = preview?.input
             deadlineError = nil
         } catch {
+            preview = nil
             draft.resolved = nil
             deadlineError = error.localizedDescription
         }
@@ -197,6 +190,7 @@ struct TodoEditor: View {
 
     private func setDeadline(_ input: String) {
         draft.deadline = input
+        resolve(input)
         focus = nil
     }
 
@@ -209,7 +203,7 @@ struct TodoEditor: View {
         focus = nil
         showPicker.toggle()
         guard showPicker else { return }
-        let input = draft.resolved?.input
+        let input = draft.resolved
         timed = input?.contains(" ") == true
         date = input.flatMap { formatter.date(from: $0) } ?? .now
         if !timed {
@@ -235,17 +229,15 @@ struct TodoEditor: View {
         if showPicker { setDeadline(formatter.string(from: date)) }
     }
 
+    private func finish() {
+        finished = true
+        store.saveError = nil
+        onFinish()
+        dismiss()
+    }
+
     private func save() {
-        guard valid else { return }
-        var subtasks = draft.subtasks.map(\.value)
-        let pending = draft.newSubtask.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !pending.isEmpty { subtasks.append(Subtask(title: pending)) }
-        if store.perform(.save(id: draft.original?.id, title: draft.title,
-                               description: draft.description, deadline: draft.resolved?.input,
-                               subtasks: subtasks, promote: draft.promote)) {
-            store.saveError = nil
-            onSave()
-            dismiss()
-        }
+        guard valid, store.perform(.save(draft: draft, asNew: conflict)) else { return }
+        finish()
     }
 }
