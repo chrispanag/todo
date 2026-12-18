@@ -253,7 +253,9 @@ The test harness uses isolated keys for each shared history. A pairing test tran
 
 The [batch codec](src/storage/sync/crypto.rs) encrypts the complete change list, including IDs, deletions and list structure, with [RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/). Each new batch uses a [random 24-byte nonce](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction). The wire format is a version byte, nonce, ciphertext and 16-byte authentication tag. The relay can observe batch lengths, order and retries.
 
-The authenticated data includes the protocol name, version, zero-based position and preceding tag (all zeros for the first batch). Each client verifies the batch before decoding it. A wrong key, altered batch, replay at another position or splice onto a different prefix aborts the pull. A relay can still withhold updates or keep two devices on separate valid histories. The shared key does not identify which device wrote a batch.
+Version 2 authenticates the protocol name, version, zero-based position, preceding tag (all zeros for the first batch) and exact UTF-8 bytes of the history identifier. All devices must use the same canonical identifier for the same account, container and zone. The identifier stays local. Clients reject version 1 batches because they lack this binding.
+
+Each client verifies the batch before decoding it. A wrong key, altered batch, replay from another history or position, or splice onto a different prefix aborts the pull. A relay can still withhold updates or keep two devices on separate valid histories. The shared key does not identify which device wrote a batch.
 
 Run the [encryption tests](src/storage/tests/sync/encryption.rs) with `cargo test --locked --lib storage::tests::sync::encryption`.
 

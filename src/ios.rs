@@ -230,8 +230,12 @@ struct Snapshot<'a> {
 }
 
 impl Session {
-    fn open(path: &Path) -> Result<Self> {
-        let mut store = Store::open(path)?;
+    fn open(path: &Path, window: bool) -> Result<Self> {
+        let mut store = if window {
+            Store::open_window(path)?
+        } else {
+            Store::open(path)?
+        };
         let list = List::new(store.load()?);
         Ok(Self {
             store,
@@ -344,7 +348,17 @@ impl Session {
                 return Ok(serde_json::to_string(&drafts)?);
             }
             Action::Protect { draft } => {
-                self.store.protect_draft(&self.list, &draft)?;
+                if let Err(error) = self.store.protect_draft(&self.list, &draft) {
+                    // Only transient writer contention may be retried by the editor.
+                    if error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(|e| e.sqlite_error_code())
+                        == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    {
+                        return Ok("false".into());
+                    }
+                    return Err(error);
+                }
                 return Ok("true".into());
             }
             Action::Discard { editing } => {
@@ -493,12 +507,16 @@ unsafe extern "C" fn todos_pair(qr: *const c_char, code: *const c_char) -> *mut 
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn todos_open(folder: *const c_char, out: *mut *mut Session) -> *mut c_char {
+unsafe extern "C" fn todos_open(
+    folder: *const c_char,
+    window: bool,
+    out: *mut *mut Session,
+) -> *mut c_char {
     let path = unsafe { CStr::from_ptr(folder) };
     match path
         .to_str()
         .map_err(Into::into)
-        .and_then(|s| Session::open(Path::new(s)))
+        .and_then(|s| Session::open(Path::new(s), window))
     {
         Ok(session) => {
             unsafe { *out = Box::into_raw(Box::new(session)) };
@@ -551,7 +569,7 @@ mod tests {
     #[test]
     fn polling_tracks_other_writers_and_the_minute_even_after_an_export() -> Result<()> {
         let folder = tempfile::tempdir()?;
-        let mut window = Session::open(folder.path())?;
+        let mut window = Session::open(folder.path(), true)?;
         let before = "2026-12-31T23:59:58";
         let after = "2027-01-01T00:00:00";
         let draft = TodoDraft {
@@ -567,7 +585,7 @@ mod tests {
         assert_eq!(saved["items"][0]["deadline"]["urgency"], "Today");
         assert!(send(&mut window, before, json!({"poll": {}}))?.is_null());
 
-        let mut shortcut = Session::open(folder.path())?;
+        let mut shortcut = Session::open(folder.path(), false)?;
         send(
             &mut shortcut,
             before,
@@ -588,7 +606,7 @@ mod tests {
     #[test]
     fn saving_after_midnight_keeps_the_preview_and_no_op_edits_preserve_undo() -> Result<()> {
         let folder = tempfile::tempdir()?;
-        let mut session = Session::open(folder.path())?;
+        let mut session = Session::open(folder.path(), true)?;
         let before = "2026-12-31T23:59:58";
         let after = "2027-01-01T00:01:00";
         let preview = send(
@@ -604,7 +622,7 @@ mod tests {
         };
         send(&mut session, before, json!({"protect": {"draft": draft}}))?;
         drop(session);
-        let mut session = Session::open(folder.path())?;
+        let mut session = Session::open(folder.path(), true)?;
         let restored = send(&mut session, after, json!({"drafts": {}}))?;
         let saved = send(
             &mut session,

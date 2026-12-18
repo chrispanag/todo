@@ -158,7 +158,7 @@ struct TodoEditor: View {
                 if field == .deadline { showPicker = false }
             }
             .onChange(of: draft) { _, value in
-                if !finished { store.protect(value) }
+                if !finished { store.protect(value, autosave: true) }
             }
             .onChange(of: date) { _, _ in applyPicker() }
             .onChange(of: timed) { _, _ in applyPicker() }

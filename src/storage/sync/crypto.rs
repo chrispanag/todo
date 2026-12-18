@@ -9,7 +9,7 @@ use chacha20poly1305::{
 };
 use zeroize::Zeroizing;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 
@@ -20,21 +20,30 @@ pub(super) struct Position {
 }
 
 impl Position {
-    fn aad(self) -> Result<Vec<u8>> {
+    fn aad(self, scope: &str) -> Result<Vec<u8>> {
         let mut aad = b"todolist/sync/batch".to_vec();
         aad.push(VERSION);
         aad.extend_from_slice(&u64::try_from(self.cursor)?.to_be_bytes());
         aad.extend_from_slice(&self.previous);
+        // The only variable-length field comes last. Both clients supply
+        // this locally, never from the envelope being verified.
+        aad.extend_from_slice(scope.as_bytes());
         Ok(aad)
     }
 }
 
 // Intentionally neither serializable nor printable.
-pub(super) struct BatchKey(XChaCha20Poly1305);
+pub(super) struct BatchKey {
+    cipher: XChaCha20Poly1305,
+    pub(super) scope: String,
+}
 
 impl BatchKey {
-    pub fn from_key(key: &SyncKey) -> Self {
-        Self(key.cipher())
+    pub fn from_key(key: &SyncKey, scope: &str) -> Self {
+        Self {
+            cipher: key.cipher(),
+            scope: scope.to_owned(),
+        }
     }
 
     pub fn seal(&self, at: Position, changes: &[Change]) -> Result<Vec<u8>> {
@@ -43,10 +52,10 @@ impl BatchKey {
         let plaintext = Zeroizing::new(serde_json::to_vec(changes)?);
         let payload = Payload {
             msg: &plaintext,
-            aad: &at.aad()?,
+            aad: &at.aad(&self.scope)?,
         };
         let ciphertext = self
-            .0
+            .cipher
             .encrypt(&nonce, payload)
             .map_err(|_| anyhow!("sync batch encryption failed"))?;
         let mut bytes = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
@@ -66,10 +75,10 @@ impl BatchKey {
         let nonce = XNonce::try_from(nonce)?;
         let payload = Payload {
             msg,
-            aad: &at.aad()?,
+            aad: &at.aad(&self.scope)?,
         };
         let plaintext = Zeroizing::new(
-            self.0
+            self.cipher
                 .decrypt(&nonce, payload)
                 .map_err(|_| anyhow!("sync batch authentication failed"))?,
         );

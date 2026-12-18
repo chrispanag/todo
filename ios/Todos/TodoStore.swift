@@ -2,6 +2,20 @@ import Foundation
 import Observation
 import os
 
+// Match the canonical local dates stored by Rust, even after the label ages.
+struct QuickDates: Equatable {
+    let today: String
+    let tomorrow: String
+
+    init(now: Date = .now, zone: TimeZone = .current) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let format = Date.ISO8601FormatStyle(timeZone: zone).year().month().day()
+        today = now.formatted(format)
+        tomorrow = calendar.date(byAdding: .day, value: 1, to: now)!.formatted(format)
+    }
+}
+
 extension Draft {
     // SwiftUI row identities are local to the editor.
     struct Child: Identifiable, Codable, Equatable {
@@ -47,9 +61,9 @@ private struct StoreError: LocalizedError {
 private final class Session: Sendable {
     private let handle: OSAllocatedUnfairLock<OpaquePointer>
 
-    init(folder: URL) throws {
+    init(folder: URL, window: Bool = false) throws {
         var result: OpaquePointer?
-        if let error = todos_open(folder.path, &result) {
+        if let error = todos_open(folder.path, window, &result) {
             defer { todos_free(error) }
             throw StoreError(message: String(cString: error))
         }
@@ -97,6 +111,9 @@ struct TodoCommands {
 final class TodoStore {
     private let folder: URL
     @ObservationIgnored private var session: Session?
+    // A window can have one Quick Add and one edit in progress. Never
+    // carry a deferred write across a successful save, discard or switch.
+    @ObservationIgnored private var pendingDrafts: [Bool: Draft] = [:]
     private(set) var snapshot = Snapshot()
     private(set) var otherSnapshot: Snapshot?
     private(set) var loadError: String?
@@ -137,7 +154,7 @@ final class TodoStore {
 
     func open() {
         do {
-            let session = try Session(folder: folder)
+            let session = try Session(folder: folder, window: true)
             settings = try session.run(.settings)
             snapshot = try session.run(.read, query: searchText)
             self.session = session
@@ -158,6 +175,7 @@ final class TodoStore {
     // Lend the session exclusively so no command can target the wrong list.
     func beginSwipeSwitch() -> Task<@MainActor () -> Bool, Never>? {
         guard let session, let target = otherSnapshot?.view, target != snapshot.view else { return nil }
+        guard flushDrafts() else { return nil }
         self.session = nil
         return Task.detached(priority: .userInitiated) { [self] in
             let result = Result { () -> (Snapshot, Snapshot?) in
@@ -216,18 +234,44 @@ final class TodoStore {
 
     // Typing shouldn't rebuild the list or change selection, search or undo.
     @discardableResult
-    func protect(_ draft: Draft) -> Bool {
-        updateDraft(.protect(draft: draft))
+    func protect(_ draft: Draft, autosave: Bool = false) -> Bool {
+        guard let session else { return false }
+        let editing = draft.original != nil
+        if autosave && pendingDrafts[editing] != nil {
+            pendingDrafts[editing] = draft
+            return false
+        }
+        do {
+            let saved: Bool = try session.run(.protect(draft: draft))
+            if saved {
+                pendingDrafts[editing] = nil
+                saveError = nil
+            } else if autosave {
+                pendingDrafts[editing] = draft
+            } else {
+                saveError = "Todos is busy. Keep this draft open and try again."
+            }
+            return saved
+        } catch {
+            if autosave { pendingDrafts[editing] = nil }
+            saveError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func flushDrafts() -> Bool {
+        for draft in pendingDrafts.values {
+            if !protect(draft) { return false }
+        }
+        return true
     }
 
     func discard(editing: Bool) -> Bool {
-        updateDraft(.discard(editing: editing))
-    }
-
-    private func updateDraft(_ action: Action) -> Bool {
         guard let session else { return false }
         do {
-            let saved: Bool = try session.run(action)
+            let saved: Bool = try session.run(.discard(editing: editing))
+            if saved { pendingDrafts[editing] = nil }
             saveError = nil
             return saved
         } catch {
@@ -239,6 +283,7 @@ final class TodoStore {
     @discardableResult
     func perform(_ action: Action) -> Bool {
         guard let session else { return false }
+        if case .switchView = action, !flushDrafts() { return false }
         do {
             if let updated: Snapshot = try session.run(action, query: searchText, hit: snapshot.hit) {
                 snapshot = updated
@@ -252,6 +297,9 @@ final class TodoStore {
                 return false
             }
             switch action {
+            case .save(let draft, _):
+                pendingDrafts[draft.original != nil] = nil
+                saveError = nil
             case .switchView, .select:
                 searchText = nil
                 saveError = nil

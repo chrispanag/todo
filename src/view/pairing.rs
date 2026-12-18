@@ -3,6 +3,7 @@ use gpui::{Image, ImageFormat, img};
 use qrcode::{Color, QrCode};
 use std::sync::Arc;
 use todolist::pairing::{Invitation, invite};
+use uuid::Uuid;
 
 struct Pairing {
     focus: FocusHandle,
@@ -11,10 +12,33 @@ struct Pairing {
 
 enum Step {
     Start,
-    Waiting,
+    Waiting(Uuid),
     Scan(Invitation, Arc<Image>),
     Code(Invitation),
     Message(String),
+}
+
+impl Step {
+    fn finish(
+        &mut self,
+        request: Uuid,
+        active: bool,
+        result: anyhow::Result<(Invitation, Vec<u8>)>,
+    ) {
+        // Losing focus invalidates the request, even if a newer one started
+        // before the old Keychain operation completed.
+        if !matches!(self, Self::Waiting(id) if *id == request) {
+            return;
+        }
+        *self = match result {
+            _ if !active => Self::Start,
+            Ok((invitation, bytes)) => Self::Scan(
+                invitation,
+                Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+            ),
+            Err(err) => Self::Message(err.to_string()),
+        };
+    }
 }
 
 pub(crate) fn show_pairing(cx: &mut App) {
@@ -45,7 +69,7 @@ pub(crate) fn show_pairing(cx: &mut App) {
                 focus.focus(window, cx);
                 cx.observe_window_activation(window, |this, window, cx| {
                     if !window.is_window_active()
-                        && matches!(this.step, Step::Scan(..) | Step::Code(_))
+                        && matches!(this.step, Step::Waiting(_) | Step::Scan(..) | Step::Code(_))
                     {
                         this.step = Step::Start;
                         cx.notify();
@@ -111,7 +135,11 @@ fn qr_png(payload: &str) -> anyhow::Result<Vec<u8>> {
 
 impl Pairing {
     fn advance(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match std::mem::replace(&mut self.step, Step::Waiting) {
+        if !window.is_window_active() || matches!(self.step, Step::Waiting(_)) {
+            return;
+        }
+        let request = Uuid::new_v4();
+        match std::mem::replace(&mut self.step, Step::Waiting(request)) {
             Step::Start | Step::Message(_) => {
                 let task = cx.background_executor().spawn(async {
                     let invitation = invite()?;
@@ -120,14 +148,8 @@ impl Pairing {
                 });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
-                    _ = this.update(cx, |this, cx| {
-                        this.step = match result {
-                            Ok((invitation, bytes)) => Step::Scan(
-                                invitation,
-                                Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-                            ),
-                            Err(err) => Step::Message(err.to_string()),
-                        };
+                    _ = this.update_in(cx, |this, window, cx| {
+                        this.step.finish(request, window.is_window_active(), result);
                         cx.notify();
                     });
                 })
@@ -135,7 +157,7 @@ impl Pairing {
             }
             Step::Scan(invitation, _) => self.step = Step::Code(invitation),
             Step::Code(_) => window.remove_window(),
-            Step::Waiting => {}
+            Step::Waiting(_) => {}
         }
         cx.notify();
     }
@@ -150,7 +172,7 @@ impl Render for Pairing {
                 "Generate or reuse a key in your Mac’s Keychain. Pair only in private. Your todos won’t transfer yet.",
                 "Generate QR Code",
             ),
-            Step::Waiting => (
+            Step::Waiting(_) => (
                 "Preparing invitation…",
                 "Allow Keychain access if prompted.",
                 "",
@@ -246,4 +268,28 @@ impl Render for Pairing {
                 )
             })
     }
+}
+
+#[test]
+fn inactive_or_superseded_requests_cannot_display_an_invitation() {
+    let result = || {
+        Ok((
+            Invitation {
+                qr: "test".into(),
+                code: zeroize::Zeroizing::new(String::new()),
+                expires: u64::MAX,
+            },
+            Vec::new(),
+        ))
+    };
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let mut step = Step::Waiting(first);
+    step.finish(first, false, result());
+    assert!(matches!(step, Step::Start));
+    step = Step::Waiting(second);
+    step.finish(first, true, result());
+    assert!(matches!(step, Step::Waiting(id) if id == second));
+    step.finish(second, true, result());
+    assert!(matches!(step, Step::Scan(..)));
 }

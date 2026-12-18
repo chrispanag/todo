@@ -23,7 +23,8 @@ pub enum AppendOutcome {
 /// for unavailable or missing history and ambiguous writes. The engine can
 /// safely resume on a later pass without guessing whether a write landed.
 pub trait Transport: Sync {
-    /// Stable, locally scoped identifier including the account, container and zone.
+    /// Canonical history ID including account, container and zone. All paired
+    /// devices must supply identical UTF-8 bytes for the same history.
     fn scope(&self) -> &str;
 
     /// Fetch from an inclusive cursor, retaining history across app restarts.

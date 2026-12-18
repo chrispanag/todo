@@ -52,7 +52,21 @@ impl Store {
         Ok(store)
     }
 
+    pub fn local_window() -> Result<Self> {
+        Self::open_window(&data_dir())
+    }
+
+    // Window callbacks are synchronous. Never spend the worker's five-second
+    // retry budget waiting for another writer on the event loop.
+    pub(crate) fn open_window(folder: &Path) -> Result<Self> {
+        Self::open_with_timeout(folder, Duration::from_millis(15))
+    }
+
     pub(crate) fn open(folder: &Path) -> Result<Self> {
+        Self::open_with_timeout(folder, Duration::from_secs(5))
+    }
+
+    fn open_with_timeout(folder: &Path, lock_wait: Duration) -> Result<Self> {
         fs::create_dir_all(folder)?;
         let path = folder.join("todos.sqlite3");
         // SQLite derives WAL and shared-memory permissions from the database.
@@ -68,7 +82,6 @@ impl Store {
         let mut db = Connection::open(path)?;
         // A burst of durable commits from other connections can keep the
         // writer slot busy for several seconds during startup or sync.
-        let lock_wait = Duration::from_secs(5);
         db.busy_timeout(lock_wait)?;
         // Two first launches may both hold read locks while switching to WAL.
         // SQLite can return BUSY immediately instead of calling the busy handler.

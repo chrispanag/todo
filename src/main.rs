@@ -401,7 +401,7 @@ impl Todos {
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Store::local().and_then(|mut store| {
+        match Store::local_window().and_then(|mut store| {
             let drafts = store.load_drafts(store.view())?;
             Ok((store.load()?, store, drafts))
         }) {
@@ -417,6 +417,12 @@ impl Todos {
     }
 
     fn switch_view(&mut self, view: TodoView, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_needs_retry() {
+            self.protect_draft(cx);
+            if self.draft_needs_retry() {
+                return;
+            }
+        }
         let Some(store) = &mut self.store else { return };
         if view == store.view() {
             return;
@@ -467,11 +473,7 @@ impl Todos {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self
-            .draft
-            .as_ref()
-            .is_some_and(|d| d.protection_error.is_some())
-        {
+        if self.draft_needs_retry() {
             self.protect_draft(cx);
         }
         let Some(store) = &mut self.store else { return };
@@ -498,8 +500,15 @@ impl Todos {
             .is_some_and(|old| old.unchanged(&self.list).is_none())
     }
 
+    fn draft_needs_retry(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|d| d.protection_error.is_some())
+    }
+
     fn input_event(&mut self, event: &InputEvent, cx: &mut Context<Self>) {
-        if matches!(event, InputEvent::Change) {
+        // The next refresh retries the latest input after a failed write.
+        if matches!(event, InputEvent::Change) && !self.draft_needs_retry() {
             self.protect_draft(cx);
         } else {
             cx.notify();
