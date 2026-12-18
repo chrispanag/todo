@@ -216,3 +216,60 @@ fn checkpoint_rejects_another_account_or_key_even_before_first_upload() -> Resul
     assert_eq!(open(SCOPE, &key)?.prepare()?.unwrap(), original);
     Ok(())
 }
+
+#[test]
+fn first_sync_reconciles_a_deletion_after_restore_in_either_order() -> Result<()> {
+    for deletion_first in [true, false] {
+        let a = tempdir()?;
+        let b = tempdir()?;
+        let mut source = Store::open(a.path())?;
+        let (original, _) = source.add_title(TodoView::Personal, "Tickets")?;
+        let mut restored = Store::open(b.path())?;
+        restored.restore_portable_snapshot(source.portable_snapshot()?)?;
+        let row = restored.load()?[0].key;
+        restored.write(Some(row), None)?;
+
+        let key = SyncKey::generate()?;
+        let mut live = Device::open(a, key.clone())?;
+        let mut deleted = Device::open(b, key)?;
+        let mut relay = Relay::default();
+        if deletion_first {
+            converge(&mut deleted, &mut live, &mut relay)?;
+        } else {
+            converge(&mut live, &mut deleted, &mut relay)?;
+        }
+        let snapshot = live.store.portable_snapshot()?;
+        assert_eq!(snapshot.deleted(), &[original.id]);
+        assert_eq!(snapshot.todos().len(), 1);
+        assert_eq!(snapshot.todos()[0].title, "Tickets (conflict copy)");
+        assert_eq!(snapshot.outline()[0].id, snapshot.todos()[0].id);
+    }
+    Ok(())
+}
+
+#[test]
+fn first_sync_rejects_another_history_even_with_the_same_pairing_key() -> Result<()> {
+    let key = SyncKey::generate()?;
+    let mut sender = Device::open(tempdir()?, key.clone())?;
+    sender.store.add_title(TodoView::Personal, "Private")?;
+    let mut net = Network::default();
+    run(&mut sender, &mut net)?;
+
+    for scope in ["other-account/history", "test-account/other-history"] {
+        net.scope = Some(scope);
+        let dir = tempdir()?;
+        let mut receiver = SyncEngine::with_key(Store::open(dir.path())?, scope, &key)?;
+        receiver.store.add_title(TodoView::Work, "Local")?;
+        let before = receiver.store.portable_snapshot()?;
+        let pending = receiver.store.pending_changes()?;
+        let upload = receiver.prepare()?.unwrap();
+        let err = block_on(receiver.sync(&mut net)).unwrap_err();
+        assert_eq!(err.to_string(), "sync batch authentication failed");
+        assert_eq!(receiver.cursor()?, 0);
+        assert_eq!(receiver.store.portable_snapshot()?, before);
+        assert_eq!(receiver.store.pending_changes()?, pending);
+        assert_eq!(receiver.prepare()?.unwrap(), upload);
+        assert_eq!(net.relay.batches.len(), 1);
+    }
+    Ok(())
+}

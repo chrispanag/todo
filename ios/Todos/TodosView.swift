@@ -117,6 +117,7 @@ struct TodosView: View {
     @State private var adding = false
     @State private var title = ""
     @State private var quickDeadline: Deadline?
+    @State private var quickDates = QuickDates()
     @State private var outline = PhoneOutline()
     @State private var paging = PhonePaging()
     @State private var deadlineDraft: Draft?
@@ -284,19 +285,28 @@ struct TodosView: View {
                 do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            quickDates = QuickDates()
+        }
         .task(id: scenePhase == .active && store.settings != nil) {
             guard scenePhase == .active, let interval = store.settings?.pollSeconds else {
+                store.flushDrafts()
                 // A released swipe still owns the session until it finishes.
                 if !paging.settling { paging.reset() }
                 return
             }
+            quickDates = QuickDates()
+            store.flushDrafts()
             store.perform(.read)
             if phone { store.prepareOther() }
             // Gate restored drafts on first activation without refocusing on every foreground event.
             hasBeenActive = true
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(interval)) } catch { return }
-                if paging.progress == 0 && !paging.settling { store.perform(.poll) }
+                if paging.progress == 0 && !paging.settling {
+                    store.flushDrafts()
+                    store.perform(.poll)
+                }
             }
         }
     }
@@ -1103,11 +1113,12 @@ struct TodosView: View {
     }
 
     private func quickPreset(_ phrase: String) -> some View {
-        let selected = quickDeadline?.label == phrase
+        let selected = quickDeadline?.input == (phrase == "Today" ? quickDates.today : quickDates.tomorrow)
         return Button(phrase) {
             do {
                 let old = quickDeadline
-                quickDeadline = selected ? nil : try store.preview(phrase.lowercased())
+                let target = try store.preview(phrase.lowercased())
+                quickDeadline = old?.input == target?.input ? nil : target
                 if !store.protect(quickDraft) { quickDeadline = old }
             } catch {
                 store.saveError = error.localizedDescription
@@ -1128,7 +1139,7 @@ struct TodosView: View {
                     set: { value in
                         guard adding, editor == nil, value != title else { return }
                         title = value
-                        store.protect(quickDraft)
+                        store.protect(quickDraft, autosave: true)
                     }
                 ))
                     .focused($titleFocused)

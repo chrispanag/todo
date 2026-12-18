@@ -65,10 +65,13 @@ impl State {
         remote: &Self,
         rows: &HashMap<Uuid, Option<PortableTodo>>,
     ) -> Vec<Placement> {
-        if local.outline == self.outline || remote.outline == local.outline {
+        // An empty outline can match the initial baseline while carrying
+        // tombstones for live rows on the other device. Check the full
+        // state before treating either side as unchanged.
+        if remote.outline == local.outline || local == self {
             return remote.outline.clone();
         }
-        if remote.outline == self.outline {
+        if remote == self {
             return local.outline.clone();
         }
         let index = |s: &State| {

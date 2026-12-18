@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 // Undo and moves keep the visible content but advance the revision.
 private extension Todo {
@@ -41,6 +42,15 @@ struct StoreTests {
         precondition(String(cString: error).contains("not configured"))
         todos_free(error)
         precondition(!FileManager.default.fileExists(atPath: folder.path))
+
+        let zone = TimeZone(secondsFromGMT: 7200)!
+        let midnight = try Date("2026-12-31T22:00:00Z", strategy: .iso8601)
+        let before = QuickDates(now: midnight.addingTimeInterval(-1), zone: zone)
+        let after = QuickDates(now: midnight, zone: zone)
+        precondition(before.today == "2026-12-31" && before.tomorrow == after.today)
+        precondition(after.today == "2027-01-01" && after.tomorrow == "2027-01-02")
+        checkBusyDraft(in: folder.appending(path: "busy"))
+
         let store = TodoStore(folder: folder)
         precondition(!store.syncAvailable)
         precondition(store.loadError == nil && store.snapshot.items.isEmpty)
@@ -417,5 +427,27 @@ struct StoreTests {
         precondition(store.perform(.save(draft: stale, asNew: true)))
         precondition(store.snapshot.items.map(\.title) == ["Project", "Book", "My version"])
         precondition(second.perform(.read) && second.snapshot.items.count == 3)
+    }
+
+    @MainActor private static func checkBusyDraft(in folder: URL) {
+        let store = TodoStore(folder: folder)
+        var writer: OpaquePointer?
+        precondition(sqlite3_open(folder.appending(path: "todos.sqlite3").path, &writer) == SQLITE_OK)
+        defer { sqlite3_close(writer) }
+        let latest = Draft(title: "Latest", quick: true)
+        precondition(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        precondition(!store.protect(Draft(title: "Early", quick: true), autosave: true))
+        precondition(!store.protect(latest, autosave: true))
+        precondition(store.saveError == nil)
+        precondition(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+        precondition(store.flushDrafts())
+        precondition(store.drafts().map(\.title) == ["Latest"])
+
+        precondition(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        let saved = Draft(title: "Saved", quick: true)
+        precondition(!store.protect(saved, autosave: true))
+        precondition(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+        precondition(store.perform(.save(draft: saved)))
+        precondition(store.flushDrafts() && store.drafts().isEmpty)
     }
 }

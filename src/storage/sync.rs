@@ -37,7 +37,6 @@ pub(super) struct Upload {
 pub struct SyncEngine {
     pub(super) store: Store,
     key: BatchKey,
-    scope: String,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -63,8 +62,7 @@ impl SyncEngine {
         Checkpoint::init(&mut store.db, &key.checkpoint_scope(scope))?;
         Ok(Self {
             store,
-            key: BatchKey::from_key(key),
-            scope: scope.to_owned(),
+            key: BatchKey::from_key(key, scope),
         })
     }
 
@@ -153,9 +151,9 @@ impl SyncEngine {
         checkpoint
             .base
             .apply(self.key.open(&mut position, &upload.bytes)?)?;
-        ensure!(transport.scope() == self.scope, "sync scope changed");
+        ensure!(transport.scope() == self.key.scope, "sync scope changed");
         let outcome = transport.append(upload.cursor, &upload.bytes).await?;
-        ensure!(transport.scope() == self.scope, "sync scope changed");
+        ensure!(transport.scope() == self.key.scope, "sync scope changed");
         Ok(outcome)
     }
 
@@ -165,7 +163,7 @@ impl SyncEngine {
         expected: Option<(&Upload, AppendOutcome)>,
     ) -> Result<usize> {
         let cursor = self.cursor()?;
-        let mut page = fetch(transport, &self.scope, cursor).await?;
+        let mut page = fetch(transport, &self.key.scope, cursor).await?;
         if let Some((upload, outcome)) = expected {
             ensure!(
                 upload.cursor == cursor && !page.batches.is_empty(),
@@ -208,7 +206,7 @@ impl SyncEngine {
             }
             skip = 0;
             let previous_head = page.head;
-            page = fetch(transport, &self.scope, position.cursor).await?;
+            page = fetch(transport, &self.key.scope, position.cursor).await?;
             ensure!(page.head >= previous_head, "relay lost history");
         }
 

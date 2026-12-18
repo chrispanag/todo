@@ -995,3 +995,41 @@ fn database_rejects_cycles_and_cross_view_parents_even_with_fresh_keys() -> Resu
     assert!(store.load()?.is_empty());
     Ok(())
 }
+
+#[test]
+fn window_writes_return_promptly_under_contention_and_can_retry() -> Result<()> {
+    let dir = tempdir()?;
+    let mut worker = Store::open(dir.path())?;
+    let mut window = Store::open_window(dir.path())?;
+    let mut list = List::new(window.load()?);
+    let draft = TodoDraft {
+        title: "Keep typing".into(),
+        ..TodoDraft::default()
+    };
+    let lock = worker
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let start = Instant::now();
+    for error in [
+        window.protect_draft(&list, &draft).unwrap_err(),
+        window
+            .save_draft(&mut list, &draft, false, Default::default())
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .unwrap()
+                .sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy)
+        );
+    }
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(list.items.is_empty());
+    lock.rollback()?;
+    window.protect_draft(&list, &draft)?;
+    window.save_draft(&mut list, &draft, false, Default::default())?;
+    assert_eq!(worker.load()?[0].todo.title, draft.title);
+    assert!(worker.load_drafts(TodoView::Personal)?.is_empty());
+    Ok(())
+}
