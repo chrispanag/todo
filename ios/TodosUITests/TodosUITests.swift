@@ -570,6 +570,17 @@ final class TodosUITests: XCTestCase {
         XCTAssertTrue(coffee.waitForExistence(timeout: 3))
     }
 
+    func testPairingIsOptIn() {
+        let app = launch()
+        app.buttons["More options"].tap()
+        app.buttons["Pair with Mac"].tap()
+        XCTAssertTrue(app.navigationBars["Pair with Mac"].waitForExistence(timeout: 3))
+        let scan = app.buttons["Scan QR Code"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 3) || app.staticTexts["Sync key saved"].exists)
+        app.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["New todo"].waitForExistence(timeout: 3))
+    }
+
     func testAboutAndExportMenu() {
         let app = launch()
         let more = app.buttons["More options"]

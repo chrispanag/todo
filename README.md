@@ -2,6 +2,19 @@
 
 Todos uses the same Rust code for SQLite storage, undo, search and deadlines on both platforms. The Mac app uses GPUI. The iPhone and iPad app uses SwiftUI. Each device keeps its own lists. There is no automatic transfer or sync between devices.
 
+## Pair an iPhone or iPad with a Mac
+
+Pairing saves a shared key for future encrypted sync. Both devices keep their existing lists. Pair in private and only with a device you trust.
+
+1. On Mac, choose **Todos → Pair iPhone or iPad… → Generate QR Code**. Todos creates a random 256-bit sync key in Keychain the first time and reuses it on subsequent invitations.
+2. On the iPhone or iPad, open **More options → Pair with Mac → Scan QR Code**. Allow camera access and scan the Mac screen with Todos.
+3. On the Mac, select **Show Code**. The QR image disappears. Enter the 12 characters on your mobile device and tap **Save Key**.
+4. When **Sync key saved** appears, close the Mac window. You can reopen **Pair with Mac** to check whether the device has a key.
+
+Invitations expire in the app after five minutes. If you switch away from the Mac window, generate a fresh invitation. Keep both parts private. Anyone who records both can recover the key even after the app stops accepting the invitation. Closing the window cannot revoke a copied key.
+
+The [pairing code](src/pairing.rs) uses Argon2id with a fresh salt and a random 12-character code to derive a wrapping key. The QR contains an authenticated, encrypted copy of the sync key. Pairing works offline. On Mac, Todos uses the default Keychain. On iOS, the item is [available only while unlocked on that device](https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly). Todos refuses to replace a different key. Key rotation and recovery are not available yet.
+
 ## Personal and Work
 
 Choose **Personal** or **Work** at the bottom of the iPhone screen or at the top on Mac and iPad. You can also press **⌘1** or **⌘2**. Existing todos stay in Personal and Work starts empty. Todos reopens the last view you used.
@@ -212,7 +225,25 @@ Each client [compares both versions with the last synced state](src/storage/test
 
 The client saves the result and its pending changes in one transaction. A committed copy keeps its UUID across retries. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
 
-This runs only in tests. Batches are plaintext and stay in memory. The relay, client cursors, last synced state and in-flight requests last only for the test. Reopening SQLite exercises durable local edits while the simulated client remains alive.
+### End-to-end encryption in the simulator
+
+The test harness uses isolated keys for each shared history. A pairing test transfers a key with the same invitation format the apps use, then exchanges encrypted batches in both directions. The normal simulator tests keep their keys outside SQLite and the relay. They do not read app Keychain items.
+
+The [batch codec](src/storage/tests/sync/simulator/crypto.rs) encrypts the complete change list, including IDs, deletions and list structure, with [RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/). Each new batch uses a [random 24-byte nonce](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction). The wire format is a version byte, nonce, ciphertext and 16-byte authentication tag. The relay can observe batch lengths, order and retries.
+
+The authenticated data includes the protocol name, version, zero-based position and preceding tag (all zeros for the first batch). Each client verifies the batch before decoding it. A wrong key, altered batch, replay at another position or splice onto a different prefix aborts the pull. A relay can still withhold updates or keep two devices on separate valid histories. The shared key does not identify which device wrote a batch.
+
+Run the [encryption tests](src/storage/tests/sync/encryption.rs) with `cargo test --locked --lib storage::tests::sync::encryption`.
+
+### Restart and retry
+
+Each simulated device saves a [checkpoint](src/storage/tests/sync/simulator/checkpoint.rs) in its temporary SQLite database. It records the next relay position, previous authentication tag, last accepted snapshot and, while an upload is in flight, the encrypted batch and local receipts. The device commits the request before sending it. Retries reuse the exact ciphertext, including after a restart.
+
+After a restart, the device checks the reserved relay position. If the position is empty, the device retries the saved bytes. If those bytes are already there, it acknowledges only matching revisions and keeps newer edits pending. If another batch took that position, the client merges the latest local changes against the saved snapshot and the new relay history.
+
+The client commits the cursor, baseline, acknowledgements and any downloaded edits together. The [recovery tests](src/storage/tests/sync/recovery.rs) close the SQLite connection and discard the client before resuming from disk. Run them with `cargo test --locked --lib storage::tests::sync::recovery`.
+
+The checkpoint table exists only in simulator databases. Local todos and the baseline snapshot remain plaintext. The in-memory relay must retain its append-only history across client restarts. Neither app enables sync or changes its database schema.
 
 ## Checks
 

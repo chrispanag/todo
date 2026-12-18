@@ -1,7 +1,7 @@
 use super::{Store, parse_view, portable::portable_todo, read_todo};
 use crate::model::portable::{Placement, PortableTodo};
 use anyhow::{Result, ensure};
-use rusqlite::{TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 /// Creation, editing and undoing a deletion all send the current value
@@ -17,6 +17,7 @@ pub enum Change {
 
 /// Opaque local acknowledgement key. A restored copy of the same todo can
 /// have the same UUID and revision, so receipts are scoped to one database.
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangeReceipt {
     store_id: Uuid,
@@ -36,6 +37,12 @@ impl Store {
     /// Reading does not consume any changes or advance the UI polling cursor.
     pub fn pending_changes(&self) -> Result<Vec<PendingChange>> {
         let tx = self.db.unchecked_transaction()?;
+        let changes = Self::pending_in(&tx)?;
+        tx.commit()?;
+        Ok(changes)
+    }
+
+    pub(super) fn pending_in(tx: &Transaction<'_>) -> Result<Vec<PendingChange>> {
         let (store_id, revision, outline_pending): (Uuid, i64, bool) = tx.query_row(
             "SELECT store_id, outline_revision, outline_pending FROM change_tracking",
             [],
@@ -89,7 +96,6 @@ impl Store {
                 },
             });
         }
-        tx.commit()?;
         Ok(changes)
     }
 
@@ -102,6 +108,15 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cleared = Self::acknowledge_in(&tx, receipts)?;
+        tx.commit()?;
+        Ok(cleared)
+    }
+
+    pub(super) fn acknowledge_in(
+        tx: &Transaction<'_>,
+        receipts: &[ChangeReceipt],
+    ) -> Result<usize> {
         let store_id: Uuid =
             tx.query_row("SELECT store_id FROM change_tracking", [], |row| row.get(0))?;
         let mut cleared = 0;
@@ -123,7 +138,6 @@ impl Store {
                 };
             }
         }
-        tx.commit()?;
         Ok(cleared)
     }
 }

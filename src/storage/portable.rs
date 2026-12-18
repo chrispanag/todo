@@ -4,7 +4,7 @@ use crate::model::{
     portable::{Placement, PortableSnapshot, PortableTodo},
 };
 use anyhow::{Result, ensure};
-use rusqlite::TransactionBehavior;
+use rusqlite::{Transaction, TransactionBehavior};
 use uuid::Uuid;
 
 pub(super) fn portable_todo(id: Uuid, todo: Todo) -> PortableTodo {
@@ -53,6 +53,16 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = Self::restore_in(&tx, snapshot)?;
+        tx.commit()?;
+        // PRAGMA data_version only observes commits from other connections.
+        if changed {
+            self.data_version = 0;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_in(tx: &Transaction<'_>, snapshot: PortableSnapshot) -> Result<bool> {
         // Check both lists and tombstones under the same lock as the inserts.
         // A window or shortcut could have added a todo since the last poll.
         let occupied: bool = tx.query_row(
@@ -66,8 +76,7 @@ impl Store {
             "Restoring a snapshot requires an empty todo database."
         );
         if snapshot.todos().is_empty() && snapshot.deleted().is_empty() {
-            tx.commit()?;
-            return Ok(());
+            return Ok(false);
         }
 
         // Tombstones carry only an ID. The default view is immaterial for
@@ -85,17 +94,13 @@ impl Store {
         // re-enables immediate checking at the end of this transaction.
         tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
         for (view, id, todo) in snapshot.into_live_rows() {
-            insert(&tx, view, id, &todo)?;
+            insert(tx, view, id, &todo)?;
         }
-        check_hierarchy(&tx)?;
+        check_hierarchy(tx)?;
         // The queue was empty under the write lock. These entries all came
         // from the insert trigger above and belong to the restored baseline.
         tx.execute("DELETE FROM pending_changes", [])?;
         tx.execute("UPDATE change_tracking SET outline_pending = 0", [])?;
-        tx.commit()?;
-
-        // PRAGMA data_version only observes commits from other connections.
-        self.data_version = 0;
-        Ok(())
+        Ok(true)
     }
 }

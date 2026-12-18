@@ -115,7 +115,7 @@ impl Render for About {
                         [("Interface", "GPUI, GPUI Component")]
                             .into_iter()
                             .chain(todolist::CREDITS.iter().copied())
-                            .chain([("Icons", "Lucide, Feather")])
+                            .chain([("QR codes", "qrcode, png"), ("Icons", "Lucide, Feather")])
                             .map(|(area, projects)| {
                                 row()
                                     .id(area)

@@ -475,6 +475,24 @@ fn string(value: String) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn todos_pair_status() -> i32 {
+    crate::pairing::has_key().map(i32::from).unwrap_or(-1)
+}
+
+// Separate from the session protocol so no secret enters todo JSON or drafts.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn todos_pair(qr: *const c_char, code: *const c_char) -> *mut c_char {
+    let (qr, code) = unsafe { (CStr::from_ptr(qr), CStr::from_ptr(code)) };
+    let (Ok(qr), Ok(code)) = (qr.to_str(), code.to_str()) else {
+        return string("Invalid pairing information.".into());
+    };
+    match crate::pairing::accept(qr, code) {
+        Ok(()) => ptr::null_mut(),
+        Err(error) => string(error.to_string()),
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn todos_open(folder: *const c_char, out: *mut *mut Session) -> *mut c_char {
     let path = unsafe { CStr::from_ptr(folder) };
     match path

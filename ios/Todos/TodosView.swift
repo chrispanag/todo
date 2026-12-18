@@ -130,6 +130,7 @@ struct TodosView: View {
     @State private var pendingView: TodoView?
     @State private var showingOptions = false
     @State private var showAbout = false
+    @State private var pairing = false
     @State private var exportDocument: TodoExport?
     @State private var exporting = false
     @State private var exportError: String?
@@ -232,6 +233,7 @@ struct TodosView: View {
                 Button("OK", role: .cancel) {}
             } message: { Text(store.saveError ?? "") }
         }
+        .sheet(isPresented: $pairing) { PairMac() }
         .sheet(isPresented: $showAbout) { AboutTodos(credits: store.settings?.credits ?? []) }
         .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json,
                       defaultFilename: store.snapshot.view.rawValue) { result in
@@ -614,6 +616,8 @@ struct TodosView: View {
                 }
             }
             Divider()
+            option("Pair with Mac", systemImage: "qrcode.viewfinder") { pairing = true }
+            Divider()
             option("About Todos", systemImage: "info.circle") { showAbout = true }
         }
         .buttonStyle(.plain)
@@ -676,7 +680,7 @@ struct TodosView: View {
 
     // Keep commands outside lazy List cells so they also work after scrolling.
     @ViewBuilder private var shortcuts: some View {
-        if editor == nil && deadlineDraft == nil && !showingOptions && !showAbout && !exporting && !editMode.isEditing {
+        if editor == nil && deadlineDraft == nil && !showingOptions && !pairing && !showAbout && !exporting && !editMode.isEditing {
             Group {
                 let visibleSelection = store.snapshot.selected.map { id in
                     phoneProjection?.rows.contains(where: { $0.id == id }) ?? true
