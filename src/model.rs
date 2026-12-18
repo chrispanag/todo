@@ -1,6 +1,7 @@
 mod deadline_input;
 mod draft;
 mod outline;
+pub mod portable;
 mod search;
 
 pub use draft::{CONFLICT, DraftIssue, DraftOrigin, TodoDraft, trim_title};

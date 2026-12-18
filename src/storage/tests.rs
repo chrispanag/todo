@@ -3,6 +3,9 @@ use crate::model::Deadline;
 use std::{collections::HashSet, sync::Barrier, thread};
 use tempfile::tempdir;
 
+mod changes;
+mod portable;
+
 fn todo(title: &str) -> Todo {
     Todo {
         title: title.into(),
