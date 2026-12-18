@@ -1,5 +1,5 @@
-//! Drop the client and connection. Only its SQLite directory and the relay
-//! survive a restart. No saved request is passed back to the new client.
+//! Drop the client and connection. The SQLite directory, separately supplied
+//! key and relay survive. No saved request is passed back to the new client.
 use super::*;
 
 fn fail_progress(device: &Device) -> Result<()> {
@@ -12,7 +12,7 @@ fn fail_progress(device: &Device) -> Result<()> {
 
 #[test]
 fn prepared_request_survives_restart_before_send_and_a_newer_edit() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = phone.store.add_title(TodoView::Personal, "Pack")?;
     let original = phone.prepare()?.unwrap().bytes;
     phone.store.write(Some(key), Some(&todo("Pack coats")))?;
@@ -26,7 +26,7 @@ fn prepared_request_survives_restart_before_send_and_a_newer_edit() -> Result<()
 
 #[test]
 fn acknowledgement_and_cursor_roll_back_together_after_remote_acceptance() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     phone.store.add_title(TodoView::Personal, "Tickets")?;
     let pending = phone.store.pending_changes()?;
     fail_progress(&phone)?;
@@ -45,7 +45,7 @@ fn acknowledgement_and_cursor_roll_back_together_after_remote_acceptance() -> Re
 
 #[test]
 fn accepted_request_precedes_later_remote_edits_on_recovery() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = phone.store.add_title(TodoView::Personal, "Trip")?;
     {
         let sent = phone.prepare()?.unwrap();
@@ -74,7 +74,7 @@ fn accepted_request_precedes_later_remote_edits_on_recovery() -> Result<()> {
 
 #[test]
 fn rejected_request_rebases_latest_changes_using_the_persisted_baseline() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = mac.store.add_title(TodoView::Personal, "Shared")?;
     converge(&mut mac, &mut phone, &mut relay)?;
     let local = phone.store.load()?[0].key;
@@ -101,7 +101,7 @@ fn rejected_request_rebases_latest_changes_using_the_persisted_baseline() -> Res
 
 #[test]
 fn checkpoint_failure_rolls_back_first_restore_and_incremental_merge() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = mac.store.add_title(TodoView::Personal, "One")?;
     mac.sync(&mut relay)?;
     fail_progress(&phone)?;
@@ -130,7 +130,7 @@ fn checkpoint_failure_rolls_back_first_restore_and_incremental_merge() -> Result
 
 #[test]
 fn restart_does_not_reset_a_bad_baseline_or_a_truncated_history() -> Result<()> {
-    let (mut phone, mut relay) = (Device::new()?, Relay::default());
+    let (mut phone, _, mut relay) = Device::pair()?;
     phone.store.add_title(TodoView::Work, "Work")?;
     phone.sync(&mut relay)?;
     phone.store.add_title(TodoView::Personal, "Personal")?;

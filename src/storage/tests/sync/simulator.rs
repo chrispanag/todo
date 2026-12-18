@@ -5,9 +5,11 @@ use crate::model::portable::{Placement, PortableSnapshot, PortableTodo};
 use tempfile::TempDir;
 
 mod checkpoint;
+mod crypto;
 mod resolution;
 
 use checkpoint::Checkpoint;
+use crypto::BatchKey;
 use rusqlite::Transaction;
 
 #[derive(Default)]
@@ -40,21 +42,28 @@ pub(super) struct Upload {
 pub(super) struct Device {
     pub store: Store,
     dir: TempDir,
+    key: BatchKey,
 }
 
 impl Device {
-    pub fn new() -> Result<Self> {
+    pub fn pair() -> Result<(Self, Self, Relay)> {
+        let key = BatchKey::generate()?;
+        Ok((Self::new(key.clone())?, Self::new(key)?, Relay::default()))
+    }
+
+    fn new(key: BatchKey) -> Result<Self> {
         let dir = tempdir()?;
         let mut store = Store::open(dir.path())?;
         Checkpoint::init(&mut store.db)?;
-        Ok(Self { store, dir })
+        Ok(Self { store, dir, key })
     }
 
+    // Model a key provisioned outside the app database surviving a restart.
     pub fn restart(self) -> Result<Self> {
-        let Self { store, dir } = self;
+        let Self { store, dir, key } = self;
         drop(store);
         let store = Store::open(dir.path())?;
-        Ok(Self { store, dir })
+        Ok(Self { store, dir, key })
     }
 
     pub fn cursor(&self) -> Result<usize> {
@@ -64,6 +73,12 @@ impl Device {
             |r| r.get(0),
         )?;
         Ok(usize::try_from(n)?)
+    }
+
+    // Seal test fixtures at this position without advancing the checkpoint.
+    pub fn seal_fixture(&self, changes: &[Change]) -> Result<Vec<u8>> {
+        self.key
+            .seal(Checkpoint::read(&self.store.db)?.position, changes)
     }
 
     pub fn prepare(&mut self) -> Result<Option<Upload>> {
@@ -82,16 +97,15 @@ impl Device {
         if changes.is_empty() {
             return Ok(None);
         }
-        let bytes = serde_json::to_vec(&changes)?;
-        if checkpoint.base.apply(changes)? == checkpoint.base {
+        if checkpoint.base.apply(changes.iter().cloned())? == checkpoint.base {
             // An offline edit followed by undo can leave a revision pending.
             Store::acknowledge_in(&tx, &receipts)?;
             tx.commit()?;
             return Ok(None);
         }
         let upload = Upload {
-            cursor: checkpoint.cursor,
-            bytes,
+            cursor: checkpoint.position.cursor,
+            bytes: self.key.seal(checkpoint.position, &changes)?,
             receipts,
         };
         Checkpoint::stage(&tx, &upload)?;
@@ -102,7 +116,11 @@ impl Device {
     pub fn send(&mut self, relay: &mut Relay, upload: &Upload) -> Result<usize> {
         let checkpoint = Checkpoint::read(&self.store.db)?;
         ensure!(checkpoint.upload.as_ref() == Some(upload), "stale upload");
-        checkpoint.base.replay(&upload.bytes)?;
+        // Authenticate a recovered outbox entry before forwarding it.
+        let mut position = checkpoint.position;
+        checkpoint
+            .base
+            .apply(self.key.open(&mut position, &upload.bytes)?)?;
         // No SQLite transaction spans the network boundary. A successful
         // reply and recovery after a lost reply use the same pull path.
         relay.append(upload.cursor, &upload.bytes)?;
@@ -118,9 +136,10 @@ impl Device {
         let tx = Transaction::new_unchecked(&self.store.db, TransactionBehavior::Immediate)?;
         let checkpoint = Checkpoint::read(&tx)?;
         ensure!(
-            checkpoint.cursor == cursor,
+            checkpoint.position.cursor == cursor,
             "another worker advanced the cursor"
         );
+        let mut position = checkpoint.position;
         let mut base = checkpoint.base;
         let mut cleared = 0;
         // The relay is append-only. A different batch at the reserved slot
@@ -129,13 +148,13 @@ impl Device {
         if let Some(upload) = checkpoint.upload
             && upload.bytes == batches[0]
         {
-            base = base.replay(&upload.bytes)?;
+            base = base.apply(self.key.open(&mut position, &upload.bytes)?)?;
             cleared = Store::acknowledge_in(&tx, &upload.receipts)?;
             batches = &batches[1..];
         }
         let mut remote = base.clone();
         for bytes in batches {
-            remote = remote.replay(bytes)?;
+            remote = remote.apply(self.key.open(&mut position, bytes)?)?;
         }
         if !batches.is_empty() {
             let pending = Store::pending_in(&tx)?;
@@ -147,7 +166,7 @@ impl Device {
                 install(&self.store, &tx, &merged, &remote)?;
             }
         }
-        Checkpoint::advance(&tx, relay.batches.len(), &remote)?;
+        Checkpoint::advance(&tx, position, &remote)?;
         tx.commit()?;
         if !batches.is_empty() {
             self.store.data_version = 0;
@@ -185,10 +204,6 @@ impl State {
             }
         }
         PortableSnapshot::new(todos, self.outline.clone(), deleted)
-    }
-
-    fn replay(&self, bytes: &[u8]) -> Result<Self> {
-        self.apply(serde_json::from_slice::<Vec<Change>>(bytes)?)
     }
 
     // Only reconcile competing histories after validating each one on its own.

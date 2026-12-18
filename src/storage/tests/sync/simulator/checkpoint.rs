@@ -1,10 +1,11 @@
 //! One local checkpoint per simulated database. Only the exact batch bytes
 //! travel to the relay. The baseline and revision receipts stay on disk here.
+use super::crypto::Position;
 use super::{Connection, PortableSnapshot, Result, State, Upload, ensure, params};
 use rusqlite::Transaction;
 
 pub(super) struct Checkpoint {
-    pub cursor: usize,
+    pub position: Position,
     pub base: State,
     pub upload: Option<Upload>,
 }
@@ -17,6 +18,7 @@ impl Checkpoint {
             "CREATE TABLE sync_checkpoint (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 cursor INTEGER NOT NULL CHECK(cursor>=0),
+                previous BLOB NOT NULL CHECK(length(previous)=16),
                 baseline BLOB NOT NULL,
                 batch BLOB,
                 receipts BLOB,
@@ -24,7 +26,7 @@ impl Checkpoint {
              ) STRICT;",
         )?;
         tx.execute(
-            "INSERT INTO sync_checkpoint(singleton,cursor,baseline) VALUES(1,0,?1)",
+            "INSERT INTO sync_checkpoint(singleton,cursor,previous,baseline) VALUES(1,0,zeroblob(16),?1)",
             [serde_json::to_vec(&State::default().snapshot()?)?],
         )?;
         tx.commit()?;
@@ -33,7 +35,7 @@ impl Checkpoint {
 
     pub fn read(db: &Connection) -> Result<Self> {
         let mut stmt = db.prepare_cached(
-            "SELECT cursor,baseline,batch,receipts FROM sync_checkpoint WHERE singleton=1",
+            "SELECT cursor,baseline,batch,receipts,previous FROM sync_checkpoint WHERE singleton=1",
         )?;
         let mut rows = stmt.query([])?;
         let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
@@ -58,8 +60,9 @@ impl Checkpoint {
                 })
             }
         };
+        let previous = row.get_ref(4)?.as_blob()?.try_into()?;
         Ok(Self {
-            cursor,
+            position: Position { cursor, previous },
             base,
             upload,
         })
@@ -79,13 +82,14 @@ impl Checkpoint {
         Ok(())
     }
 
-    pub fn advance(tx: &Transaction<'_>, cursor: usize, base: &State) -> Result<()> {
+    pub fn advance(tx: &Transaction<'_>, position: Position, base: &State) -> Result<()> {
         let changed = tx.execute(
-            "UPDATE sync_checkpoint SET cursor=?1,baseline=?2,batch=NULL,receipts=NULL
+            "UPDATE sync_checkpoint SET cursor=?1,baseline=?2,previous=?3,batch=NULL,receipts=NULL
              WHERE cursor < ?1",
             params![
-                i64::try_from(cursor)?,
-                serde_json::to_vec(&base.snapshot()?)?
+                i64::try_from(position.cursor)?,
+                serde_json::to_vec(&base.snapshot()?)?,
+                position.previous.as_slice()
             ],
         )?;
         ensure!(changed == 1, "checkpoint did not advance");

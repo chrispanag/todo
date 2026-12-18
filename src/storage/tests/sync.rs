@@ -1,6 +1,7 @@
 use super::*;
 use simulator::{Device, Relay};
 
+mod encryption;
 mod recovery;
 mod simulator;
 
@@ -24,7 +25,7 @@ fn converge(first: &mut Device, second: &mut Device, relay: &mut Relay) -> Resul
 
 #[test]
 fn offline_additions_and_independent_edits_converge() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     phone.store.add_title(TodoView::Personal, "Tickets")?;
     mac.store.add_title(TodoView::Work, "Report")?;
     let stale = mac.prepare()?.unwrap();
@@ -50,7 +51,7 @@ fn offline_additions_and_independent_edits_converge() -> Result<()> {
 
 #[test]
 fn lost_reply_and_retry_after_reopening_keep_a_newer_edit() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = phone.store.add_title(TodoView::Personal, "Pack")?;
     let sent = phone.prepare()?.unwrap();
     // The relay stored the batch, but the reply never reached the phone.
@@ -72,7 +73,7 @@ fn lost_reply_and_retry_after_reopening_keep_a_newer_edit() -> Result<()> {
 
 #[test]
 fn reorder_nest_transfer_and_concurrent_completion_keep_local_drafts() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let draft = TodoDraft {
         title: "Phone only".into(),
         ..TodoDraft::default()
@@ -106,7 +107,7 @@ fn reorder_nest_transfer_and_concurrent_completion_keep_local_drafts() -> Result
 
 #[test]
 fn deletion_and_undo_cross_devices_without_resurrection_or_new_ids() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = mac.store.add_title(TodoView::Personal, "Book")?;
     converge(&mut mac, &mut phone, &mut relay)?;
     let mut list = List::new(phone.store.load()?);
@@ -123,18 +124,29 @@ fn deletion_and_undo_cross_devices_without_resurrection_or_new_ids() -> Result<(
 
 #[test]
 fn malformed_batch_and_failed_install_leave_the_cursor_retryable() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     mac.store.add_title(TodoView::Personal, "Baseline")?;
     converge(&mut mac, &mut phone, &mut relay)?;
     let before = phone.store.portable_snapshot()?;
     mac.store.add_title(TodoView::Personal, "First")?;
     mac.store.add_title(TodoView::Work, "Second")?;
-    mac.sync(&mut relay)?;
-    let intact = relay.batches.pop().unwrap();
-    let mut incomplete: Vec<Change> = serde_json::from_slice(&intact)?;
+    let mut incomplete: Vec<_> = mac
+        .store
+        .pending_changes()?
+        .into_iter()
+        .map(|p| p.change)
+        .collect();
     incomplete.retain(|c| !matches!(c, Change::Outline(_)));
-    relay.batches.push(serde_json::to_vec(&incomplete)?);
-    assert!(phone.pull(&relay).is_err());
+    let invalid = mac.seal_fixture(&incomplete)?;
+    mac.sync(&mut relay)?;
+    let intact = std::mem::replace(&mut relay.batches[1], invalid);
+    assert!(
+        phone
+            .pull(&relay)
+            .unwrap_err()
+            .to_string()
+            .contains("Missing todo placement")
+    );
     assert_eq!(phone.cursor()?, 1);
     relay.batches[1] = intact;
     phone.store.db.execute_batch(
@@ -157,7 +169,7 @@ fn malformed_batch_and_failed_install_leave_the_cursor_retryable() -> Result<()>
 
 #[test]
 fn matching_offline_edits_need_only_one_upload() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     mac.store.add_title(TodoView::Personal, "Call")?;
     converge(&mut mac, &mut phone, &mut relay)?;
     for device in [&mut mac, &mut phone] {
@@ -172,7 +184,7 @@ fn matching_offline_edits_need_only_one_upload() -> Result<()> {
 
 #[test]
 fn concurrent_reorder_and_nesting_both_survive() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     for name in ["First", "Second", "Third"] {
         mac.store.add_title(TodoView::Personal, name)?;
     }
@@ -194,7 +206,7 @@ fn concurrent_reorder_and_nesting_both_survive() -> Result<()> {
 #[test]
 fn independent_fields_merge_in_either_upload_order() -> Result<()> {
     for phone_first in [true, false] {
-        let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+        let (mut phone, mut mac, mut relay) = Device::pair()?;
         let initial = Todo {
             deadline: Some(Deadline::Day("2027-01-15".parse()?)),
             ..todo("Trip")
@@ -233,7 +245,7 @@ fn independent_fields_merge_in_either_upload_order() -> Result<()> {
 
 #[test]
 fn conflicting_fields_keep_one_copy_across_rollback_and_retry() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let key = mac.store.write(None, Some(&todo("Shared")))?;
     converge(&mut mac, &mut phone, &mut relay)?;
     let local = phone.store.load()?[0].key;
@@ -305,7 +317,7 @@ fn conflicting_fields_keep_one_copy_across_rollback_and_retry() -> Result<()> {
 #[test]
 fn delete_versus_edit_preserves_tombstone_and_recovers_the_edit() -> Result<()> {
     for delete_first in [true, false] {
-        let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+        let (mut phone, mut mac, mut relay) = Device::pair()?;
         let (a, _) = mac.store.add_title(TodoView::Work, "Trip")?;
         converge(&mut mac, &mut phone, &mut relay)?;
         let b = phone.store.read_view(TodoView::Work)?[0].key;
@@ -331,7 +343,7 @@ fn delete_versus_edit_preserves_tombstone_and_recovers_the_edit() -> Result<()> 
 
 #[test]
 fn opposite_nesting_keeps_the_accepted_link_without_a_cycle() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (a, _) = mac.store.add_title(TodoView::Personal, "A")?;
     let (b, _) = mac.store.add_title(TodoView::Personal, "B")?;
     converge(&mut mac, &mut phone, &mut relay)?;
@@ -351,7 +363,7 @@ fn opposite_nesting_keeps_the_accepted_link_without_a_cycle() -> Result<()> {
 #[test]
 fn unrelated_reorders_combine_and_overlapping_moves_keep_relay_order() -> Result<()> {
     for overlap in [false, true] {
-        let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+        let (mut phone, mut mac, mut relay) = Device::pair()?;
         for title in ["A", "B", "C", "D"] {
             mac.store.add_title(TodoView::Personal, title)?;
         }
@@ -384,8 +396,7 @@ fn unrelated_reorders_combine_and_overlapping_moves_keep_relay_order() -> Result
 fn a_new_child_survives_its_parent_being_deleted_or_moved_offline() -> Result<()> {
     for transfer in [true, false] {
         for parent_first in [true, false] {
-            let (mut phone, mut mac, mut relay) =
-                (Device::new()?, Device::new()?, Relay::default());
+            let (mut phone, mut mac, mut relay) = Device::pair()?;
             let (parent, _) = mac.store.add_title(TodoView::Personal, "Trip")?;
             converge(&mut mac, &mut phone, &mut relay)?;
             let child = phone.store.write(
@@ -422,7 +433,7 @@ fn a_new_child_survives_its_parent_being_deleted_or_moved_offline() -> Result<()
 
 #[test]
 fn a_conflict_copy_is_stable_when_another_upload_wins_the_retry() -> Result<()> {
-    let (mut phone, mut mac, mut relay) = (Device::new()?, Device::new()?, Relay::default());
+    let (mut phone, mut mac, mut relay) = Device::pair()?;
     let (key, _) = mac.store.add_title(TodoView::Personal, "Shared")?;
     converge(&mut mac, &mut phone, &mut relay)?;
     let other = phone.store.load()?[0].key;

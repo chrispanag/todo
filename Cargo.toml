@@ -23,8 +23,11 @@ gpui-component = "1.0.0"
 gpui-kit-assets = "1.0.0"
 
 [dev-dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = "0.4"
 syn = { version = "2", features = ["full"] }
 tempfile = "3"
+zeroize = "1"
 
 [profile.dev]
 debug = 0

@@ -212,15 +212,25 @@ Each client [compares both versions with the last synced state](src/storage/test
 
 The client saves the result and its pending changes in one transaction. A committed copy keeps its UUID across retries. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
 
+### End-to-end encryption in the simulator
+
+The test harness gives each pair of devices a fresh random 256-bit key for one shared history. Both devices retain their own copy across simulated restarts. The key stays outside SQLite and the relay. The harness simulates key provisioning. Device pairing, Keychain storage, recovery and key rotation remain future work.
+
+The [batch codec](src/storage/tests/sync/simulator/crypto.rs) encrypts the complete change list, including IDs, deletions and list structure, with [RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/). Each new batch uses a [random 24-byte nonce](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction). The wire format is a version byte, nonce, ciphertext and 16-byte authentication tag. The relay can observe batch lengths, order and retries.
+
+The authenticated data includes the protocol name, version, zero-based position and preceding tag (all zeros for the first batch). Each client verifies the batch before decoding it. A wrong key, altered batch, replay at another position or splice onto a different prefix aborts the pull. A relay can still withhold updates or keep two devices on separate valid histories. The shared key does not identify which device wrote a batch.
+
+Run the [encryption tests](src/storage/tests/sync/encryption.rs) with `cargo test --locked --lib storage::tests::sync::encryption`.
+
 ### Restart and retry
 
-Each simulated device saves a [checkpoint](src/storage/tests/sync/simulator/checkpoint.rs) in its temporary SQLite database. It records the next relay position, the last accepted snapshot, and, while an upload is in flight, the exact outbound bytes and local receipts. The device commits the request before sending it. Only the batch goes to the relay.
+Each simulated device saves a [checkpoint](src/storage/tests/sync/simulator/checkpoint.rs) in its temporary SQLite database. It records the next relay position, previous authentication tag, last accepted snapshot and, while an upload is in flight, the encrypted batch and local receipts. The device commits the request before sending it. Retries reuse the exact ciphertext, including after a restart.
 
 After a restart, the device checks the reserved relay position. If the position is empty, the device retries the saved bytes. If those bytes are already there, it acknowledges only matching revisions and keeps newer edits pending. If another batch took that position, the client merges the latest local changes against the saved snapshot and the new relay history.
 
 The client commits the cursor, baseline, acknowledgements and any downloaded edits together. The [recovery tests](src/storage/tests/sync/recovery.rs) close the SQLite connection and discard the client before resuming from disk. Run them with `cargo test --locked --lib storage::tests::sync::recovery`.
 
-The checkpoint table exists only in simulator databases. The relay stays in memory and must retain its append-only history across client restarts. The simulator uses plaintext test data. Neither app enables sync or changes its database schema.
+The checkpoint table exists only in simulator databases. Local todos and the baseline snapshot remain plaintext. The in-memory relay must retain its append-only history across client restarts. Neither app enables sync or changes its database schema.
 
 ## Checks
 
