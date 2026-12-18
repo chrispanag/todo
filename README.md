@@ -138,7 +138,7 @@ Todos stores both lists locally in `~/Library/Application Support/Todos/todos.sq
 
 Each change commits in its own SQLite transaction. Other instances on this Mac can add todos concurrently. The window checks for changes every two seconds and when it regains focus. If a todo changes elsewhere while you're editing it, choose **Save as new** to keep your draft as a separate todo, or press **Esc** to see the latest list. Undo skips todos changed by another writer.
 
-Keep the database on a local disk with its `-wal` and `-shm` files. Cloud sync isn't enabled. Each todo has a UUID and a revision. The database tracks the latest pending revision for each todo, including deletion markers, in the same transaction as the change.
+Keep the database on a local disk with its `-wal` and `-shm` files. Cloud sync isn't enabled. Each todo has a UUID and a revision. The database records pending content, deletions and changes to the outline in the same transaction as the edit.
 
 ### Scripts and JSON export
 
@@ -173,6 +173,22 @@ Both apps use [packaging/Version.xcconfig](packaging/Version.xcconfig) for relea
 The Mac window calls the Rust library directly. On iOS, [TodoStore.swift](ios/Todos/TodoStore.swift) sends typed commands through [the Rust bridge](src/ios.rs). Both use the same [commands](src/commands.rs), [model](src/model.rs) and [SQLite store](src/storage.rs). Keep validation, conflict detection, selection and ordering rules in Rust. Each interface owns its controls, focus, gestures, animations and layout. The phone sends visible row IDs when its compact outline hides steps.
 
 [Contract.swift](ios/Todos/Contract.swift) is generated from the Rust model and bridge declarations. After changing a wire type, run `UPDATE_SWIFT=1 cargo test --locked --test swift` and commit the regenerated file. The generator assumes camelCase field names and action names. The regular test suite checks the generated file, and `./ios/test-store.sh` exercises the actual Swift and Rust encoders with temporary data.
+
+### Portable data
+
+[`Store::portable_snapshot()`](src/storage/portable.rs) reads both lists in a single query without switching views. The [version 1 Rust model](src/model/portable.rs) separates todo content from an ordered list of UUIDs, views and parent links. It keeps the saved order even when completed subtasks appear last on screen. Deletion markers contain only UUIDs. Local revisions, SQLite positions, drafts and preferences stay on the device.
+
+The model validates IDs and the hierarchy when decoding. `Store::restore_portable_snapshot()` restores both lists in one transaction. It refuses to overwrite any saved todos, deletion markers or pending changes. A failure rolls back the entire restore. Local drafts and preferences survive. Restored rows start at revision 1 with an empty upload queue, and subsequent edits enter the queue normally.
+
+The serialized snapshot is plaintext. This internal Rust API leaves the existing JSON export unchanged and doesn't send data anywhere.
+
+### Change tracking and acknowledgement
+
+[`Store::pending_changes()`](src/storage/changes.rs) reads the queue for both lists in a single transaction. Repeated edits to a todo share one entry. Creation, editing and undoing a deletion produce an `Upsert` with the latest content. A `Delete` contains only the UUID. A move, reorder or change of parent queues one `Outline` with the full saved order. Adding or removing a todo also changes the outline, which can become empty.
+
+Reading leaves the queue intact. Keep each receipt local and pass only successful receipts to `Store::acknowledge_changes()`. It returns the number of records cleared. Stale and duplicate receipts are harmless. A receipt from a different database aborts the whole acknowledgement. Keep related content and outline changes together when saving an atomic operation.
+
+Opening a database upgrades it to [schema version 5](src/changes.sql). The migration keeps pending revisions and includes the outline once if any entries were waiting. Older builds reject the upgraded database. Use a separate `TODOLIST_DATA_DIR` to test different builds side by side.
 
 ## Checks
 

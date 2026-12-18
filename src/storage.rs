@@ -12,6 +12,13 @@ use std::{
 };
 use uuid::Uuid;
 
+mod changes;
+mod portable;
+
+pub use changes::{Change, ChangeReceipt, PendingChange};
+
+const SCHEMA_VERSION: i64 = 5;
+
 pub struct Store {
     db: Connection,
     data_version: i64,
@@ -82,12 +89,12 @@ impl Store {
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
         let schema_version =
             |db: &Connection| db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        if schema_version(&db)? != 4 {
+        if schema_version(&db)? != SCHEMA_VERSION {
             // Another process may have created the schema while we waited for the lock.
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version = schema_version(&tx)?;
             ensure!(
-                (0..=4).contains(&version),
+                (0..=SCHEMA_VERSION).contains(&version),
                 "Unsupported Todos database version {version}."
             );
             if version == 0 {
@@ -102,15 +109,14 @@ impl Store {
             if version < 4 {
                 tx.execute_batch(include_str!("drafts.sql"))?;
             }
+            if version < 5 {
+                tx.execute_batch(include_str!("changes.sql"))?;
+            }
             tx.commit()?;
         }
         let last: String =
             db.query_row("SELECT last_view FROM preferences", [], |row| row.get(0))?;
-        let view = match last.as_str() {
-            "Personal" => TodoView::Personal,
-            "Work" => TodoView::Work,
-            _ => bail!("Unknown todo view."),
-        };
+        let view = parse_view(&last)?;
         Ok(Self {
             db,
             data_version: 0,
@@ -268,26 +274,19 @@ impl Store {
 
     fn read_view(&self, view: TodoView) -> Result<Vec<Record>> {
         let mut stmt = self.db.prepare(
-            "SELECT position, id, revision, title, description, deadline, done, parent_id
+            "SELECT title, description, deadline, done, parent_id, position, id, revision
              FROM todos WHERE view_name = ?1 AND deleted = 0 ORDER BY position",
         )?;
         let mut rows = stmt.query([view.name()])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
-            let deadline: Option<String> = row.get(5)?;
             items.push(Record {
                 key: Key {
-                    position: row.get(0)?,
-                    id: row.get(1)?,
-                    revision: row.get(2)?,
+                    position: row.get(5)?,
+                    id: row.get(6)?,
+                    revision: row.get(7)?,
                 },
-                todo: Todo {
-                    title: row.get(3)?,
-                    description: row.get(4)?,
-                    deadline: deadline.as_deref().map(serde_json::from_str).transpose()?,
-                    done: row.get(6)?,
-                    parent: row.get(7)?,
-                },
+                todo: read_todo(row)?,
             });
         }
         Ok(items)
@@ -669,6 +668,25 @@ impl Store {
     }
 }
 
+fn parse_view(name: &str) -> Result<TodoView> {
+    match name {
+        "Personal" => Ok(TodoView::Personal),
+        "Work" => Ok(TodoView::Work),
+        _ => bail!("Unknown todo view."),
+    }
+}
+
+fn read_todo(row: &rusqlite::Row<'_>) -> Result<Todo> {
+    let deadline: Option<String> = row.get(2)?;
+    Ok(Todo {
+        title: row.get(0)?,
+        description: row.get(1)?,
+        deadline: deadline.as_deref().map(serde_json::from_str).transpose()?,
+        done: row.get(3)?,
+        parent: row.get(4)?,
+    })
+}
+
 fn clear_draft(db: &Connection, view: TodoView, editing: bool, body: &str) -> Result<()> {
     db.execute(
         "DELETE FROM drafts WHERE view_name=?1 AND editing=?2 AND body=?3",
@@ -706,7 +724,7 @@ fn write_row(
     value: Option<&Todo>,
 ) -> Result<Key> {
     let key = match (expected, value) {
-        (None, Some(todo)) => insert(db, view, todo)?,
+        (None, Some(todo)) => insert(db, view, Uuid::new_v4(), todo)?,
         (None, None) => bail!("Missing todo to delete."),
         (Some(key), value) => {
             // A tombstone retains identity and ordering. The old text is
@@ -744,8 +762,7 @@ fn write_row(
     Ok(key)
 }
 
-fn insert(db: &Connection, view: TodoView, todo: &Todo) -> Result<Key> {
-    let id = Uuid::new_v4();
+fn insert(db: &Connection, view: TodoView, id: Uuid, todo: &Todo) -> Result<Key> {
     let position = db.prepare_cached(
         "INSERT INTO todos (id, title, description, deadline, done, view_name, parent_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?.insert(params![
