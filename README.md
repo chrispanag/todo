@@ -205,13 +205,18 @@ Opening a database upgrades it to [schema version 5](src/changes.sql). The migra
 
 ### Shared sync engine
 
-The [Rust engine](src/storage/sync.rs) owns encryption, merging, retries and acknowledgements. Neither app starts a sync worker yet. CloudKit is the planned transport. The in-memory relay is the only implementation so far.
+The [Rust engine](src/storage/sync.rs) owns encryption, merging, retries and acknowledgements. Both apps build the native CloudKit adapter. Neither app starts a sync worker yet. Pairing alone never contacts iCloud.
 
 After the user opts in and pairs the devices, open one worker per database on a background thread. Give it a dedicated connection and a stable history identifier that includes the authenticated account, container and zone.
 
 ```rust
-use todolist::{storage::Store, sync::{SyncEngine, Transport}};
+use todolist::{
+    cloudkit::{CloudKitTransport, Environment},
+    storage::Store,
+    sync::{SyncEngine, Transport},
+};
 
+let mut transport = CloudKitTransport::connect(container_id, Environment::Development).await?;
 let mut engine = SyncEngine::open(Store::local()?, transport.scope())?;
 let report = engine.sync(&mut transport).await?;
 ```
@@ -224,6 +229,21 @@ The [async transport interface](src/storage/sync/transport.rs) has two network o
 - `append(cursor, ciphertext)` conditionally writes one immutable batch and advances the head atomically. An identical retry succeeds. When a different batch occupies the slot, the engine pulls, merges and retries. The engine reads the slot back before acknowledging it. Each pass makes at most eight append attempts.
 
 The adapter must fail requests if the account changes. It owns provider-specific tokens, authentication and network errors. The caller schedules another pass after a failure. No SQLite transaction spans a transport call. The [transport tests](src/storage/tests/sync/transport.rs) exercise partial downloads, ambiguous responses, account changes and concurrent edits.
+
+### Native CloudKit transport
+
+The [Rust adapter](src/cloudkit.rs) calls the same [Objective-C implementation](src/cloudkit/CloudKit.m) on macOS and iOS. Connecting looks up the current user and opens or creates the custom zone `TodosSyncV1` in the private database. The local scope includes the container, environment, user and zone. An account change invalidates the session.
+
+| Record type | Record name | Fields |
+| --- | --- | --- |
+| `TodosHead` | `head` | `nextCursor` (Int64), the next free position |
+| `TodosBatch` | `batch-0`, `batch-1`, … | `ciphertext` (Bytes) up to 512 KiB, otherwise `ciphertextAsset` (Asset) |
+
+The adapter reads up to 16 consecutive IDs in each page. It rejects missing batches and truncated histories. A write saves the fetched head and a new batch together using [atomic changes and server change tags](https://developer.apple.com/documentation/cloudkit/ckrecordzone/capabilities-swift.struct/atomic). If another device claims the position first, the adapter reads it back to distinguish an identical retry from a conflict. Large batches use [assets](https://developer.apple.com/documentation/cloudkit/ckasset) so the encrypted payload stays outside the [record size limit](https://developer.apple.com/documentation/cloudkit/ckrecord).
+
+Run `cargo test --locked --lib cloudkit` to exercise native operations with a [test database](src/cloudkit/Fake.m), including an encrypted exchange between two SQLite stores. These tests use no iCloud account.
+
+Live sync still needs [CloudKit signing and entitlements](https://developer.apple.com/documentation/cloudkit/enabling-cloudkit-in-your-app) for both apps, a shared container, and an opt-in worker. Supply the environment matching the signed build. The environment argument scopes the local checkpoint and cannot switch Apple's server environment. The default ad hoc Mac bundle and unsigned simulator builds are for local use. Test with a development container before deploying both record types to production.
 
 ### Two-device sync simulator
 

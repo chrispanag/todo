@@ -11,10 +11,14 @@ ios = []
 anyhow = "1"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
 base64 = "0.22"
+block2 = "0.6"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 chrono = { version = "0.4", features = ["serde"] }
 core-foundation = "0.10"
+futures-channel = "0.3"
 getrandom = "0.4"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSEnumerator", "NSObject", "NSString"] }
 regex = "1"
 rusqlite = { version = "0.44.0", features = ["bundled", "uuid"] }
 security-framework-sys = "2"
@@ -31,6 +35,9 @@ gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
 gpui-component = "1.0.0"
 gpui-kit-assets = "1.0.0"
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 pollster = "0.4"

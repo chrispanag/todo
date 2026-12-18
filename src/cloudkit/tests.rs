@@ -1,0 +1,146 @@
+use super::*;
+use pollster::block_on;
+
+#[link(name = "todos_cloudkit_fake", kind = "static")]
+unsafe extern "C" {
+    fn todos_cloud_fake_new() -> *mut NSObject;
+    fn todos_cloud_fake_session(cloud: &NSObject) -> *mut TDCloudSession;
+    fn todos_cloud_fake_fault(cloud: &NSObject, fault: &NSString);
+    fn todos_cloud_fake_upload_removed(cloud: &NSObject) -> bool;
+}
+
+pub(crate) struct Fake(Retained<NSObject>);
+
+impl Fake {
+    pub(crate) fn new() -> Self {
+        Self(unsafe { Retained::from_raw(todos_cloud_fake_new()) }.unwrap())
+    }
+
+    pub(crate) fn fault(&self, name: &str) {
+        unsafe { todos_cloud_fake_fault(&self.0, &NSString::from_str(name)) };
+    }
+
+    pub(crate) fn open(&self) -> Result<CloudKitTransport> {
+        self.connect(Environment::Development)
+    }
+
+    fn connect(&self, env: Environment) -> Result<CloudKitTransport> {
+        let session = unsafe { Retained::from_raw(todos_cloud_fake_session(&self.0)) }.unwrap();
+        block_on(CloudKitTransport::open(
+            session,
+            "iCloud.example.Tests",
+            env,
+        ))
+    }
+}
+
+#[test]
+fn large_batches_round_trip_as_assets_and_remove_temporary_uploads() -> Result<()> {
+    let fake = Fake::new();
+    let mut transport = fake.open()?;
+    let bytes = vec![47; 1_100_000];
+    fake.fault("quota");
+    assert!(block_on(transport.append(0, &bytes)).is_err());
+    assert!(unsafe { todos_cloud_fake_upload_removed(&fake.0) });
+    fake.fault("");
+    assert_eq!(
+        block_on(transport.append(0, &bytes))?,
+        AppendOutcome::Accepted
+    );
+    assert!(unsafe { todos_cloud_fake_upload_removed(&fake.0) });
+    assert_eq!(block_on(transport.fetch(0))?.batches, [bytes]);
+    Ok(())
+}
+
+#[test]
+fn native_pages_preserve_slot_order_and_immutable_retries() -> Result<()> {
+    let fake = Fake::new();
+    let mut transport = fake.open()?;
+    assert_eq!(block_on(transport.fetch(0))?.head, 0);
+    for cursor in 0..18 {
+        let bytes = [cursor as u8, 0, 255];
+        assert_eq!(
+            block_on(transport.append(cursor, &bytes))?,
+            AppendOutcome::Accepted
+        );
+    }
+    let page = block_on(transport.fetch(0))?;
+    assert_eq!(page.head, 18);
+    assert_eq!(
+        page.batches,
+        (0..16).map(|i| vec![i, 0, 255]).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        block_on(transport.fetch(16))?.batches,
+        [[16, 0, 255], [17, 0, 255]]
+    );
+    assert!(block_on(transport.fetch(18))?.batches.is_empty());
+    assert!(block_on(transport.fetch(19)).is_err());
+    assert_eq!(
+        block_on(transport.append(3, &[3, 0, 255]))?,
+        AppendOutcome::Accepted
+    );
+    assert_eq!(
+        block_on(transport.append(3, b"other"))?,
+        AppendOutcome::Conflict
+    );
+    assert_eq!(block_on(transport.fetch(3))?.batches[0], [3, 0, 255]);
+    Ok(())
+}
+
+#[test]
+fn concurrent_save_failures_and_lost_replies_are_distinct() -> Result<()> {
+    let fake = Fake::new();
+    let mut transport = fake.open()?;
+    fake.fault("quota");
+    assert!(block_on(transport.append(0, b"one")).is_err());
+    assert_eq!(block_on(transport.fetch(0))?.head, 0);
+    fake.fault("race");
+    assert_eq!(
+        block_on(transport.append(0, b"one"))?,
+        AppendOutcome::Conflict
+    );
+    assert_eq!(block_on(transport.fetch(0))?.batches[0], b"winner");
+    fake.fault("lost-reply");
+    assert!(block_on(transport.append(1, b"two")).is_err());
+    fake.fault("");
+    assert_eq!(
+        block_on(transport.append(1, b"two"))?,
+        AppendOutcome::Accepted
+    );
+    assert_eq!(block_on(transport.fetch(0))?.head, 2);
+    Ok(())
+}
+
+#[test]
+fn missing_history_and_non_atomic_zones_fail_closed() -> Result<()> {
+    let fake = Fake::new();
+    fake.fault("non-atomic");
+    assert!(fake.open().is_err());
+    fake.fault("");
+    let mut transport = fake.open()?;
+    block_on(transport.append(0, b"one"))?;
+    for fault in ["gap", "bad-head", "no-head"] {
+        fake.fault(fault);
+        assert!(block_on(transport.fetch(0)).is_err(), "{fault}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_account_change_during_a_read_permanently_invalidates_the_session() -> Result<()> {
+    let fake = Fake::new();
+    let mut transport = fake.open()?;
+    assert_ne!(
+        transport.scope(),
+        fake.connect(Environment::Production)?.scope()
+    );
+    block_on(transport.append(0, b"one"))?;
+    fake.fault("switch-during-read");
+    assert!(block_on(transport.fetch(0)).is_err());
+    assert_ne!(transport.scope(), fake.open()?.scope());
+    fake.fault("");
+    assert!(block_on(transport.append(1, b"two")).is_err());
+    assert_eq!(block_on(fake.open()?.fetch(0))?.head, 1);
+    Ok(())
+}

@@ -13,6 +13,6 @@ SUPPORTS_MACCATALYST = NO
 // Debug code lives in Todos.debug.dylib. Skip the empty dSYM for its launcher.
 DEBUG_INFORMATION_FORMAT[config=Debug] = dwarf
 SWIFT_OBJC_BRIDGING_HEADER = Todos/Todos.h
-OTHER_LDFLAGS = $(inherited) "$(BUILT_PRODUCTS_DIR)/libtodolist.a"
+OTHER_LDFLAGS = $(inherited) "$(BUILT_PRODUCTS_DIR)/libtodolist.a" -framework CloudKit
 // Cargo reads the Rust toolchain, registry and sources outside the Xcode project.
 ENABLE_USER_SCRIPT_SANDBOXING = NO
