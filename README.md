@@ -200,7 +200,17 @@ cargo test --locked --lib storage::tests::sync
 
 The [test harness](src/storage/tests/sync/simulator.rs) gives the phone and Mac separate temporary SQLite databases. Each sends its pending changes as a single batch and keeps the receipts local. An in-memory relay accepts batches in order. Retrying the same bytes at the same position is safe. A different batch at that position requires a pull first.
 
-The clients merge independent edits and put concurrent additions in relay order. Different edits to the same todo, deletion versus editing, and incompatible outline changes pause the pull and preserve the local queue. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
+Each client [compares both versions with the last synced state](src/storage/tests/sync/simulator/resolution.rs). The relay's acceptance order breaks ties. Device clocks and local revision numbers play no part in that decision.
+
+| Concurrent changes | Simulator result |
+| --- | --- |
+| Different fields on one todo | Merge the title, notes, deadline and completion independently. Identical edits need one upload. |
+| Different values for the same field | Keep the first accepted value on the original. Preserve the other device's complete version in one new top-level todo labeled `(conflict copy)` in its source list. |
+| Deletion and a content edit | Keep the original UUID deleted and save the edited version as a conflict copy. |
+| Reordering and adding tasks | Combine moves in separate ranges. The first accepted order wins for overlapping moves. Additions in the same gap follow relay order. |
+| Nesting and moving between lists | Keep compatible placements. The first accepted placement wins competing moves. Detach a child if its parent is missing, is in another list or would create a cycle. |
+
+The client saves the result and its pending changes in one transaction. A committed copy keeps its UUID across retries. Successful scenarios check that both snapshots match, both queues are empty, and another sync sends nothing.
 
 This runs only in tests. Batches are plaintext and stay in memory. The relay, client cursors, last synced state and in-flight requests last only for the test. Reopening SQLite exercises durable local edits while the simulated client remains alive.
 

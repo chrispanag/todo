@@ -4,6 +4,8 @@ use super::*;
 use crate::model::portable::{Placement, PortableSnapshot, PortableTodo};
 use tempfile::TempDir;
 
+mod resolution;
+
 #[derive(Default)]
 pub(super) struct Relay {
     pub batches: Vec<Vec<u8>>,
@@ -93,14 +95,12 @@ impl Device {
         }
         let version = self.store.version()?;
         let pending = self.store.pending_changes()?;
-        let mut merged = remote.clone();
-        for p in &pending {
-            merged.merge(&self.base, p.change.clone())?;
-        }
         if self.cursor == 0 && pending.is_empty() {
-            self.store.restore_portable_snapshot(merged.snapshot()?)?;
+            self.store.restore_portable_snapshot(remote.snapshot()?)?;
         } else {
-            install(&mut self.store, version, merged.snapshot()?, &pending)?;
+            let local = self.base.apply(pending.into_iter().map(|p| p.change))?;
+            let merged = self.base.resolve(&local, &remote);
+            install(&mut self.store, version, &merged, &remote)?;
         }
         self.cursor = relay.batches.len();
         self.base = remote;
@@ -138,67 +138,37 @@ impl State {
     }
 
     fn replay(&self, bytes: &[u8]) -> Result<Self> {
+        self.apply(serde_json::from_slice::<Vec<Change>>(bytes)?)
+    }
+
+    // Only reconcile competing histories after validating each one on its own.
+    fn apply(&self, changes: impl IntoIterator<Item = Change>) -> Result<Self> {
         let mut next = self.clone();
-        for change in serde_json::from_slice::<Vec<Change>>(bytes)? {
-            next.merge(self, change)?;
+        let mut seen = HashSet::new();
+        for change in changes {
+            let (id, value) = match change {
+                Change::Upsert(t) => (t.id, Some(t)),
+                Change::Delete(id) => (id, None),
+                Change::Outline(outline) => {
+                    ensure!(seen.insert(None), "repeated outline in batch");
+                    next.outline = outline;
+                    continue;
+                }
+            };
+            ensure!(seen.insert(Some(id)), "repeated todo in batch");
+            next.rows.insert(id, value);
         }
-        // Validate content and placement together, at the batch boundary.
         next.snapshot()?;
         Ok(next)
     }
-
-    fn merge(&mut self, base: &Self, change: Change) -> Result<()> {
-        let (id, value) = match change {
-            Change::Upsert(todo) => (todo.id, Some(todo)),
-            Change::Delete(id) => (id, None),
-            Change::Outline(local) => {
-                if self.outline == base.outline || self.outline == local {
-                    self.outline = local;
-                } else {
-                    // Independent appends keep relay order, then local order.
-                    ensure!(
-                        self.outline.starts_with(&base.outline) && local.starts_with(&base.outline),
-                        "outline conflict"
-                    );
-                    self.outline.extend_from_slice(&local[base.outline.len()..]);
-                }
-                return Ok(());
-            }
-        };
-        let current = self.rows.get(&id);
-        ensure!(
-            current == base.rows.get(&id) || current == Some(&value),
-            "todo conflict: {id}"
-        );
-        self.rows.insert(id, value);
-        Ok(())
-    }
 }
 
-// Exercise real SQLite triggers. Keep local drafts, preferences, revisions and
-// queued edits intact. Suppress only the queue entries created by this pull.
-fn install(
-    store: &mut Store,
-    version: i64,
-    snapshot: PortableSnapshot,
-    pending: &[PendingChange],
-) -> Result<()> {
+// Keep exactly the changes still needed relative to the relay, including
+// new conflict copies. Commit their receipts and the resolved rows together.
+fn install(store: &mut Store, version: i64, merged: &State, remote: &State) -> Result<()> {
+    let snapshot = merged.snapshot()?;
     let tx = rusqlite::Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
     ensure!(store.version()? == version, "local writer raced pull");
-    let mut dirty = HashSet::new();
-    let mut outline_pending = false;
-    for p in pending {
-        match &p.change {
-            Change::Upsert(t) => {
-                dirty.insert(t.id);
-            }
-            Change::Delete(id) => {
-                dirty.insert(*id);
-            }
-            Change::Outline(_) => outline_pending = true,
-        }
-    }
-
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
     for id in snapshot.deleted() {
         tx.execute(
@@ -241,19 +211,15 @@ fn install(
         store.portable_snapshot()? == snapshot,
         "pull did not reproduce snapshot"
     );
-    for id in snapshot
-        .deleted()
-        .iter()
-        .copied()
-        .chain(snapshot.todos().iter().map(|t| t.id))
-    {
-        if !dirty.contains(&id) {
+    for (id, value) in &merged.rows {
+        if remote.rows.get(id) == Some(value) {
             tx.execute("DELETE FROM pending_changes WHERE todo_id=?1", [id])?;
         }
     }
-    if !outline_pending {
-        tx.execute("UPDATE change_tracking SET outline_pending=0", [])?;
-    }
+    tx.execute(
+        "UPDATE change_tracking SET outline_pending=?1",
+        [snapshot.outline() != remote.outline],
+    )?;
     tx.commit()?;
     store.data_version = 0;
     Ok(())
