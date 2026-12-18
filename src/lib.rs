@@ -1,3 +1,4 @@
+pub mod cloudkit;
 mod commands;
 #[cfg(any(feature = "ios", test))]
 mod ios;

@@ -24,7 +24,7 @@ struct PairMac: View {
                         ProgressView("Checking Keychain…")
                     } else if paired {
                         Text("Sync key saved").font(.title2.bold())
-                        Text("The key is in Keychain. Your lists are still local.")
+                        Text("The key is in Keychain. Pairing alone doesn’t transfer todos.")
                     } else if scanning {
                         Scanner { value in
                             scanning = false
@@ -51,7 +51,7 @@ struct PairMac: View {
                         Button("Scan Again") { reset() }.disabled(saving)
                     } else {
                         Text("On your Mac, open Todos → Pair iPhone or iPad and generate a QR code.")
-                        Text("Only pair with a Mac you trust. This saves a shared key in Keychain. Your todos won’t transfer yet.")
+                        Text("Only pair with a Mac you trust. This saves a shared key in Keychain. Pairing alone doesn’t transfer todos.")
                             .foregroundStyle(.secondary)
                         Button("Scan QR Code") { Task { await scan() } }
                             .buttonStyle(.borderedProminent)

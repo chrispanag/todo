@@ -1,0 +1,6 @@
+// Shared by Xcode and packaging/cloudkit.py. Use plain KEY = value lines.
+// Override these in the ignored CloudKit.local.xcconfig after enrollment.
+TODOS_CLOUDKIT = Off
+TODOS_CLOUDKIT_TEAM =
+TODOS_BUNDLE_ID = com.chrispanag.todos
+TODOS_CONTAINER = iCloud.com.chrispanag.todos

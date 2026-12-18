@@ -4,6 +4,7 @@ mod motion;
 mod pairing;
 mod reorder;
 mod subtasks;
+mod sync;
 
 pub(crate) use about::show_about;
 pub(crate) use find::Find;
@@ -1217,6 +1218,30 @@ impl Render for Todos {
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             );
+        }
+        if todolist::cloudkit::manual::environment().is_some() {
+            if self.syncing {
+                root = root.child(
+                    div()
+                        .px(px(22.))
+                        .pb(px(8.))
+                        .text_size(px(13.))
+                        .text_color(c.quiet)
+                        .child("Syncing both lists…"),
+                );
+            } else {
+                root = root.on_action(cx.listener(Todos::sync_now));
+                if let Some(issue) = &self.sync_issue {
+                    root = root.child(
+                        div()
+                            .px(px(22.))
+                            .pb(px(8.))
+                            .text_size(px(13.))
+                            .text_color(c.quiet)
+                            .child(format!("Sync delayed. {issue}")),
+                    );
+                }
+            }
         }
         let error = if let Some(message) = self
             .draft

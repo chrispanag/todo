@@ -58,7 +58,7 @@ impl SyncEngine {
         Self::with_key(store, scope, &SyncKey::load()?)
     }
 
-    pub(super) fn with_key(mut store: Store, scope: &str, key: &SyncKey) -> Result<Self> {
+    pub(crate) fn with_key(mut store: Store, scope: &str, key: &SyncKey) -> Result<Self> {
         ensure!(!scope.trim().is_empty(), "missing sync scope");
         Checkpoint::init(&mut store.db, &key.checkpoint_scope(scope))?;
         Ok(Self {

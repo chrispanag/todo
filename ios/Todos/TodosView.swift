@@ -131,6 +131,8 @@ struct TodosView: View {
     @State private var showingOptions = false
     @State private var showAbout = false
     @State private var pairing = false
+    @State private var confirmSync = false
+    @State private var syncResult: String?
     @State private var exportDocument: TodoExport?
     @State private var exporting = false
     @State private var exportError: String?
@@ -234,6 +236,24 @@ struct TodosView: View {
             } message: { Text(store.saveError ?? "") }
         }
         .sheet(isPresented: $pairing) { PairMac() }
+        .alert("Sync both lists with iCloud?", isPresented: $confirmSync) {
+            Button("Cancel", role: .cancel) {}
+            Button("Sync Now") {
+                Task {
+                    let failure = await store.syncNow()
+                    syncResult = failure ?? "Sync complete."
+                }
+            }
+        } message: {
+            Text(TodoCommands.syncMode == 1
+                ? "This merges your encrypted test lists in the development container and keeps them in sync automatically while Todos is open."
+                : "This merges Personal and Work, including deletions, with your encrypted iCloud history and keeps them in sync while Todos is open.")
+        }
+        .alert("iCloud Sync", isPresented: Binding(
+            get: { syncResult != nil }, set: { if !$0 { syncResult = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(syncResult ?? "") }
         .sheet(isPresented: $showAbout) { AboutTodos(credits: store.settings?.credits ?? []) }
         .fileExporter(isPresented: $exporting, document: exportDocument, contentType: .json,
                       defaultFilename: store.snapshot.view.rawValue) { result in
@@ -253,6 +273,17 @@ struct TodosView: View {
         )) {
             Button("OK", role: .cancel) {}
         } message: { Text(store.saveError ?? "") }
+        .task(id: scenePhase == .active && store.settings != nil && store.syncAvailable) {
+            guard scenePhase == .active, store.settings != nil, store.syncAvailable else { return }
+            var activated = true
+            while !Task.isCancelled {
+                if paging.progress == 0 && !paging.settling {
+                    await store.syncIfDue(activated: activated)
+                    activated = false
+                }
+                do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+            }
+        }
         .task(id: scenePhase == .active && store.settings != nil) {
             guard scenePhase == .active, let interval = store.settings?.pollSeconds else {
                 // A released swipe still owns the session until it finishes.
@@ -617,6 +648,16 @@ struct TodosView: View {
             }
             Divider()
             option("Pair with Mac", systemImage: "qrcode.viewfinder") { pairing = true }
+            if store.syncAvailable {
+                Divider()
+                option(store.syncing ? "Syncing…" : "Sync Now…", systemImage: "arrow.triangle.2.circlepath.icloud") {
+                    confirmSync = true
+                }
+                .disabled(store.syncing)
+                if let issue = store.syncIssue {
+                    Text("Sync delayed. \(issue)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Divider()
             option("About Todos", systemImage: "info.circle") { showAbout = true }
         }

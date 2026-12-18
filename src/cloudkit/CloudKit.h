@@ -1,0 +1,20 @@
+#import <CloudKit/CloudKit.h>
+
+// The Rust owner holds one strong reference. In-flight operations retain
+// the session and copy the completion block until their last callback.
+@interface TDCloudSession : NSObject
+- (instancetype)initWithContainer:(CKContainer *)container;
+@end
+
+typedef void (^TDOpenReply)(NSString *account, NSString *error);
+typedef void (^TDPageReply)(int64_t head, NSArray<NSData *> *batches, NSString *error);
+typedef void (^TDWriteReply)(int32_t saved, NSString *error);
+
+TDCloudSession *todos_cloud_create(NSString *identifier) NS_RETURNS_RETAINED;
+void todos_cloud_open(TDCloudSession *session, TDOpenReply reply);
+double todos_cloud_retry_after(void);
+void todos_cloud_subscribe(TDCloudSession *session);
+bool todos_cloud_push(NSDictionary *info);
+bool todos_cloud_take_push(void);
+void todos_cloud_fetch(TDCloudSession *session, int64_t cursor, TDPageReply reply);
+void todos_cloud_append(TDCloudSession *session, int64_t cursor, NSData *bytes, TDWriteReply reply);

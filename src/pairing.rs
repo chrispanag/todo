@@ -16,7 +16,16 @@ const PREFIX: &str = "todos-pair-v1.";
 const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const LIFETIME: u64 = 300;
 const INVALID: &str = "Check the QR code and the 12 characters on your Mac.";
-const SERVICE: &str = "local.todolist.Todos.sync.v1";
+fn service() -> &'static str {
+    if matches!(
+        crate::cloudkit::manual::environment(),
+        Some(crate::cloudkit::Environment::Development)
+    ) {
+        "local.todolist.Todos.sync.development.v1"
+    } else {
+        "local.todolist.Todos.sync.v1"
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct SyncKey(Zeroizing<[u8; 32]>);
@@ -29,7 +38,7 @@ impl SyncKey {
     }
 
     pub(crate) fn load() -> Result<Self> {
-        keychain::read(SERVICE)?.ok_or_else(|| anyhow!("Pair this device before syncing."))
+        keychain::read(service())?.ok_or_else(|| anyhow!("Pair this device before syncing."))
     }
 
     // Local identifier only. Never send this fingerprint to the transport.
@@ -148,15 +157,15 @@ pub(crate) fn unwrap_invitation(qr: &str, code: &str, time: u64) -> Result<SyncK
 }
 
 pub fn has_key() -> Result<bool> {
-    Ok(keychain::read(SERVICE)?.is_some())
+    Ok(keychain::read(service())?.is_some())
 }
 
 pub fn invite() -> Result<Invitation> {
-    let key = match keychain::read(SERVICE)? {
+    let key = match keychain::read(service())? {
         Some(key) => key,
         None => {
             let key = SyncKey::generate()?;
-            keychain::store(SERVICE, &key)?;
+            keychain::store(service(), &key)?;
             key
         }
     };
@@ -165,7 +174,7 @@ pub fn invite() -> Result<Invitation> {
 
 pub fn accept(qr: &str, code: &str) -> Result<()> {
     let key = unwrap_invitation(qr, code, now()?)?;
-    keychain::store(SERVICE, &key)
+    keychain::store(service(), &key)
 }
 
 #[cfg(test)]

@@ -59,6 +59,10 @@ private final class Session: Sendable {
 
     deinit { handle.withLockUnchecked { todos_close($0) } }
 
+    func syncDue(activated: Bool) -> Bool {
+        handle.withLockUnchecked { todos_sync_due($0, activated ? 1 : 0) != 0 }
+    }
+
     func run<T: Decodable>(_ action: Action, query: String? = nil, hit: UUID? = nil) throws -> T {
         try JSONDecoder().decode(T.self, from: response(action, query: query, hit: hit))
     }
@@ -79,7 +83,10 @@ private final class Session: Sendable {
 }
 
 struct TodoCommands {
-    static let directory = URL.applicationSupportDirectory.appending(path: "Todos")
+    static let syncMode = todos_sync_mode()
+    static let directory = URL.applicationSupportDirectory.appending(
+        path: syncMode == 1 ? "Todos Development" : "Todos"
+    )
     let folder: URL
 
     init(folder: URL = directory) { self.folder = folder }
@@ -128,6 +135,36 @@ final class TodoStore {
     init(folder: URL = TodoCommands.directory) {
         self.folder = folder
         open()
+    }
+
+    private(set) var syncing = false
+    private(set) var syncIssue: String?
+    var syncAvailable: Bool { TodoCommands.syncMode != 0 && folder == TodoCommands.directory }
+
+    func syncIfDue(activated: Bool) async {
+        guard syncAvailable, !syncing, session?.syncDue(activated: activated) == true else { return }
+        _ = await syncNow(automatic: true)
+    }
+
+    func syncNow(automatic: Bool = false) async -> String? {
+        guard syncAvailable, !syncing, session != nil else { return "Sync unavailable." }
+        syncing = true
+        defer { syncing = false }
+        let path = folder.path
+        let error: String? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                if let error = automatic ? todos_sync_automatic(path) : todos_sync_now(path) {
+                    defer { todos_free(error) }
+                    continuation.resume(returning: String(cString: error))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+        // A pull may have committed even if the subsequent upload failed.
+        syncIssue = error
+        perform(.poll)
+        return error
     }
 
     func export() throws -> Data {

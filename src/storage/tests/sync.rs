@@ -458,3 +458,52 @@ fn a_conflict_copy_is_stable_when_another_upload_wins_the_retry() -> Result<()> 
     assert_eq!(rows[2].todo.title, "Phone (conflict copy)");
     Ok(())
 }
+
+#[test]
+fn cloudkit_transports_encrypted_changes_between_two_persistent_stores() -> Result<()> {
+    use crate::cloudkit::tests::Fake;
+    use crate::pairing::SyncKey;
+    use crate::sync::{SyncEngine, Transport};
+    use pollster::block_on;
+
+    let cloud = Fake::new();
+    let mut first = cloud.open()?;
+    let mut second = cloud.open()?;
+    let key = SyncKey::generate()?;
+    let phone_dir = tempdir()?;
+    let mac_dir = tempdir()?;
+    let phone_store = || Store::open(phone_dir.path());
+    let mac_store = || Store::open(mac_dir.path());
+    let mut phone = SyncEngine::with_key(phone_store()?, first.scope(), &key)?;
+    let mut mac = SyncEngine::with_key(mac_store()?, second.scope(), &key)?;
+    let title = "Confidential phone task";
+    phone_store()?.add_title(TodoView::Personal, title)?;
+    cloud.fault("lost-reply");
+    assert!(block_on(phone.sync(&mut first)).is_err());
+    assert_eq!(phone.cursor()?, 0);
+    assert!(!phone_store()?.pending_changes()?.is_empty());
+    drop(phone);
+    cloud.fault("");
+    let batch = block_on(second.fetch(0))?.batches.remove(0);
+    assert!(
+        !batch
+            .windows(title.len())
+            .any(|window| window == title.as_bytes())
+    );
+    mac_store()?.add_title(TodoView::Work, "Mac task")?;
+    block_on(mac.sync(&mut second))?;
+    let mut phone = SyncEngine::with_key(phone_store()?, first.scope(), &key)?;
+    let report = block_on(phone.sync(&mut first))?;
+    assert_eq!((report.cursor, report.accepted), (2, 0));
+    assert_eq!(mac_store()?.load()?[0].todo.title, title);
+    assert_eq!(
+        phone_store()?.read_view(TodoView::Work)?[0].todo.title,
+        "Mac task"
+    );
+    assert_eq!(
+        phone_store()?.portable_snapshot()?,
+        mac_store()?.portable_snapshot()?
+    );
+    assert!(phone_store()?.pending_changes()?.is_empty());
+    Ok(())
+}

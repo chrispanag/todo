@@ -17,3 +17,8 @@ xcuserdata/
 .env
 .env.*
 !.env.example
+
+# Local Apple signing settings and provisioning profiles
+/packaging/CloudKit.local.xcconfig
+*.mobileprovision
+*.provisionprofile

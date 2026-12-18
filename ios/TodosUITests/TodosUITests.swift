@@ -4,6 +4,69 @@ import XCTest
 final class TodosUITests: XCTestCase {
     private var phone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
 
+    // On a paired development install, wait for the other device to create
+    // a unique fixture. Return its deletion without ever tapping Sync Now.
+    func testForegroundExchange() throws {
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["TODOS_LIVE_SYNC"] == "1" && env["TODOS_EXCHANGE_ID"] != nil)
+        let id = try XCTUnwrap(env["TODOS_EXCHANGE_ID"].flatMap(UUID.init(uuidString:)))
+        let title = "Sync check " + id.uuidString.prefix(8)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        XCTAssertTrue(app.buttons["More options"].waitForExistence(timeout: 10))
+        app.buttons["Personal"].tap()
+        let item = app.buttons[String(title)]
+        XCTAssertFalse(item.exists)
+        let background = env["TODOS_TEST_BACKGROUND"] == "1"
+        if background {
+            XCUIDevice.shared.press(.home)
+            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        }
+        print("EXCHANGE_READY", Date().timeIntervalSince1970)
+        if background {
+            // Leave time to inspect the phone checkpoint with no foreground
+            // checks. Delivery is best effort, so always test resume as well.
+            XCTAssertFalse(app.wait(for: .runningForeground, timeout: 30))
+            print("EXCHANGE_RESUME", Date().timeIntervalSince1970)
+            app.activate()
+        }
+        XCTAssertTrue(item.waitForExistence(timeout: 55))
+        print("EXCHANGE_ARRIVED", Date().timeIntervalSince1970)
+        item.swipeLeft(velocity: .slow)
+        let delete = app.buttons["Delete"]
+        if delete.waitForExistence(timeout: 1) { delete.tap() }
+        XCTAssertTrue(item.waitForNonExistence(timeout: 4))
+        print("EXCHANGE_DELETED", Date().timeIntervalSince1970)
+        // Keep the app in the foreground for its automatic upload.
+        XCTAssertFalse(item.waitForExistence(timeout: 10))
+    }
+
+    // Explicitly opt in on a paired development install. The normal UI tests
+    // always use isolated temporary stores with sync disabled.
+    func testPairedDevelopmentSync() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TODOS_LIVE_SYNC"] == "1")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launch()
+        let menu = app.buttons["More options"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 10))
+        menu.tap()
+        let sync = app.buttons["Sync Now…"]
+        XCTAssertTrue(sync.waitForExistence(timeout: 10))
+        sync.tap()
+        let confirm = app.alerts["Sync both lists with iCloud?"]
+        let development = confirm.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", "development container")
+        ).firstMatch
+        XCTAssertTrue(development.waitForExistence(timeout: 5))
+        confirm.buttons["Sync Now"].tap()
+        let result = app.alerts["iCloud Sync"]
+        XCTAssertTrue(result.waitForExistence(timeout: 60))
+        XCTAssertTrue(result.staticTexts["Sync complete."].exists)
+        result.buttons["OK"].tap()
+    }
+
     private func undo(_ app: XCUIApplication) {
         if phone && !app.buttons["Undo"].exists { app.buttons["More options"].tap() }
         app.buttons["Undo"].tap()

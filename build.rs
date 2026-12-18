@@ -19,9 +19,27 @@ fn main() {
     );
     println!("cargo::rerun-if-changed=packaging/Version.xcconfig");
     println!("cargo::rerun-if-changed=packaging/icon.swift");
+    println!("cargo::rerun-if-changed=src/cloudkit/CloudKit.h");
+    println!("cargo::rerun-if-changed=src/cloudkit/CloudKit.m");
+    let mut native = cc::Build::new();
+    native.flag("-fobjc-arc").flag("-fblocks");
+    native
+        .clone()
+        .file("src/cloudkit/CloudKit.m")
+        .compile("todos_cloudkit");
+    println!("cargo::rustc-link-lib=framework=CloudKit");
+    println!("cargo::rustc-link-lib=framework=Foundation");
+    // Only the Rust test target links the separate fake CloudKit archive.
+    println!("cargo::rerun-if-changed=src/cloudkit/Fake.m");
+    native
+        .cargo_metadata(false)
+        .file("src/cloudkit/Fake.m")
+        .compile("todos_cloudkit_fake");
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
+    println!("cargo::rustc-link-lib=framework=AppKit");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let status = Command::new("swift")

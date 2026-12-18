@@ -25,6 +25,7 @@ actions!(
     [
         AboutTodos,
         PairDevice,
+        SyncNow,
         Quit,
         Close,
         NewTodo,
@@ -170,13 +171,16 @@ fn setup_shortcuts(cx: &mut App) {
     cx.on_action(|_: &AboutTodos, cx| cx.defer(view::show_about));
     cx.on_action(|_: &PairDevice, cx| cx.defer(view::show_pairing));
     cx.on_action(|_: &Quit, cx| cx.quit());
+    let mut app_menu = vec![
+        MenuItem::action("About Todos", AboutTodos),
+        MenuItem::action("Pair iPhone or iPad…", PairDevice),
+    ];
+    if todolist::cloudkit::manual::environment().is_some() {
+        app_menu.push(MenuItem::action("Sync Now…", SyncNow));
+    }
+    app_menu.extend([MenuItem::separator(), MenuItem::action("Quit Todos", Quit)]);
     cx.set_menus([
-        Menu::new("Todos").items([
-            MenuItem::action("About Todos", AboutTodos),
-            MenuItem::action("Pair iPhone or iPad…", PairDevice),
-            MenuItem::separator(),
-            MenuItem::action("Quit Todos", Quit),
-        ]),
+        Menu::new("Todos").items(app_menu),
         Menu::new("File").items([
             MenuItem::action("New Todo", NewTodo),
             MenuItem::action("Edit Todo", EditTodo),
@@ -324,6 +328,9 @@ impl Draft {
 
 struct Todos {
     store: Option<Store>,
+    syncing: bool,
+    sync_on_activation: bool,
+    sync_issue: Option<String>,
     list: List,
     other_list: List,
     focus: FocusHandle,
@@ -347,6 +354,9 @@ impl Todos {
         focus.focus(window, cx);
         let mut todos = Self {
             store: None,
+            syncing: false,
+            sync_on_activation: true,
+            sync_issue: None,
             list: List::default(),
             other_list: List::default(),
             focus,
@@ -364,7 +374,9 @@ impl Todos {
             save_error: None,
         };
         todos.reload(window, cx);
-        cx.observe_window_activation(window, |this, _, cx| {
+        todos.start_automatic_sync(cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.sync_on_activation |= window.is_window_active();
             this.refresh(cx);
             cx.notify();
         })
