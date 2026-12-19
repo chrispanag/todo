@@ -13,12 +13,14 @@ use std::{
 use uuid::Uuid;
 
 mod changes;
+mod sky;
+pub use sky::{SkyDay, Star};
 mod portable;
 pub mod sync;
 
 pub use changes::{Change, ChangeReceipt, PendingChange};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 pub struct Store {
     db: Connection,
@@ -159,6 +161,15 @@ impl Store {
             }
             if version < 5 {
                 tx.execute_batch(include_str!("changes.sql"))?;
+            }
+            if version < 6 {
+                tx.execute_batch(
+                    "CREATE TABLE stars (
+                    view_name TEXT NOT NULL, day TEXT NOT NULL, todo_id BLOB NOT NULL,
+                    PRIMARY KEY(view_name, day, todo_id)
+                ) STRICT, WITHOUT ROWID;
+                PRAGMA user_version=6;",
+                )?;
             }
             tx.commit()?;
         }
@@ -666,7 +677,12 @@ impl Store {
                 let saved = self.change_view(keys, self.view, Some(before))?;
                 list.apply_undo(saved);
             }
-            Some(Undo::Write { keys, before, .. }) => {
+            Some(Undo::Write {
+                keys,
+                before,
+                star_day,
+                ..
+            }) => {
                 let tx = self
                     .db
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -676,6 +692,15 @@ impl Store {
                     .map(|(&key, todo)| write_row(&tx, self.view, Some(key), todo.as_ref()))
                     .collect::<Result<_>>()?;
                 check_hierarchy(&tx)?;
+                if let Some(day) = star_day {
+                    sky::set_star(
+                        &tx,
+                        self.view,
+                        *day,
+                        keys[0].id,
+                        before[0].as_ref().unwrap().done,
+                    )?;
+                }
                 tx.commit()?;
                 list.apply_undo(saved);
             }

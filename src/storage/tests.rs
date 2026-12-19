@@ -1033,3 +1033,59 @@ fn window_writes_return_promptly_under_contention_and_can_retry() -> Result<()> 
     assert!(worker.load_drafts(TodoView::Personal)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn stars_follow_local_completions_and_undo_across_midnight() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+    let tomorrow = day.succ_opt().unwrap();
+    let personal = TodoView::Personal;
+    store.add_title(personal, "Pack")?;
+    let mut list = List::new(store.load()?);
+    store.toggle_on(&mut list, 0, day, |_| {})?;
+    let week = store.sky(personal, tomorrow)?;
+    assert_eq!(week.len(), 7);
+    assert_eq!(week[5].count, 1);
+    assert_eq!(week[6].count, 0);
+    assert_eq!(store.sky(TodoView::Work, day)?[6].count, 0);
+    store.toggle_on(&mut list, 0, tomorrow, |_| {})?;
+    store.undo(&mut list)?;
+    assert_eq!(store.sky(personal, tomorrow)?[6].count, 0);
+    store.undo(&mut list)?;
+    assert_eq!(store.sky(personal, day)?[6].count, 0);
+    store.toggle_on(&mut list, 0, day, |_| {})?;
+    store.toggle_on(&mut list, 0, day, |_| {})?;
+    assert_eq!(store.sky(personal, day)?[6].count, 0);
+    store.undo(&mut list)?;
+    assert_eq!(Store::open(dir.path())?.sky(personal, day)?[6].count, 1);
+    Ok(())
+}
+
+#[test]
+fn stars_ignore_subtasks_and_previously_completed_items() -> Result<()> {
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let parent = store.write(None, Some(&todo("Trip")))?;
+    store.write(
+        None,
+        Some(&Todo {
+            parent: Some(parent.id),
+            ..todo("Pack")
+        }),
+    )?;
+    store.write(
+        None,
+        Some(&Todo {
+            done: true,
+            ..todo("Old")
+        }),
+    )?;
+    let mut list = List::new(store.load()?);
+    store.toggle(&mut list, 1, |_| {})?;
+    let day = chrono::Local::now().date_naive();
+    assert_eq!(store.sky(store.view(), day)?[6].count, 0);
+    store.toggle(&mut list, 0, |_| {})?;
+    assert_eq!(store.sky(store.view(), day)?[6].count, 1);
+    Ok(())
+}

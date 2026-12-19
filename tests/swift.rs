@@ -77,6 +77,8 @@ fn structure(out: &mut String, item: syn::ItemStruct) {
         "Subtask" => ("Subtask", "Codable, Equatable"),
         "DraftOrigin" => ("DraftOrigin", "Codable, Equatable"),
         "TodoDraft" => ("Draft", "Identifiable, Codable, Equatable"),
+        "Star" => ("Star", "Decodable, Equatable"),
+        "SkyDay" => ("SkyDay", "Decodable, Equatable"),
         "Snapshot" => ("Snapshot", "Decodable"),
         "Settings" => ("Settings", "Decodable"),
         "Credit" => ("Credit", "Decodable"),
@@ -102,7 +104,7 @@ fn structure(out: &mut String, item: syn::ItemStruct) {
             ("Snapshot", _, "Bool") => " = false",
             ("Snapshot", _, "Int") => " = 0",
             ("Snapshot", _, "TodoView") => " = .personal",
-            ("Snapshot", _, "[Todo]" | "[UUID]") => " = []",
+            ("Snapshot", _, "[Todo]" | "[UUID]" | "[SkyDay]") => " = []",
             _ => "",
         };
         writeln!(out, "    {binding} {field}: {ty}{default}").unwrap();
@@ -173,6 +175,7 @@ fn swift_contract() {
         "src/model.rs",
         "src/model/outline.rs",
         "src/model/draft.rs",
+        "src/storage/sky.rs",
         "src/ios.rs",
     ] {
         for item in syn::parse_file(&fs::read_to_string(source).unwrap())

@@ -341,6 +341,7 @@ struct Todos {
     scroll: ScrollHandle,
     other_scroll: ScrollHandle,
     motion: view::Motion,
+    sky: view::Sky,
     drag_origin: gpui::Point<gpui::Pixels>,
     drag_hold: view::DragHold,
     dragging: Option<Key>,
@@ -368,6 +369,7 @@ impl Todos {
             focus,
             scroll: ScrollHandle::new(),
             other_scroll: ScrollHandle::new(),
+            sky: Default::default(),
             motion: view::Motion::new(cx.background_executor().now()),
             drag_origin: Default::default(),
             drag_hold: Default::default(),
@@ -424,6 +426,7 @@ impl Todos {
             Ok((store.load()?, store, drafts))
         }) {
             Ok((items, store, drafts)) => {
+                self.sky.update(&store, false);
                 self.store = Some(store);
                 self.list = List::new(items);
                 self.load_error = None;
@@ -462,6 +465,7 @@ impl Todos {
                 return;
             }
         };
+        self.sky.update(store, false);
         if self.dragging.take().is_some() {
             cx.stop_active_drag(window);
         }
@@ -501,6 +505,7 @@ impl Todos {
         match store.refresh_if_changed(&mut self.list) {
             Ok(false) => return,
             Ok(true) => {
+                self.sky.update(store, false);
                 self.motion.settle();
                 if let Some(find) = &mut self.find {
                     find.refresh(&self.list, cx);
@@ -857,6 +862,7 @@ impl Todos {
         match store.undo(&mut self.list) {
             Ok(()) => {
                 self.transferred = None;
+                self.sky.update(store, false);
                 self.motion.undone(
                     &reopened,
                     cx.background_executor().now(),
@@ -924,6 +930,7 @@ impl Todos {
             self.motion.toggled(list, &self.scroll, i, cx);
         }) {
             Ok(()) => {
+                self.sky.update(store, true);
                 self.save_error = None;
                 self.reveal(cx);
             }

@@ -91,6 +91,7 @@ struct StoreTests {
         let second = store.snapshot.items[1]
         precondition(first.id != second.id)
         precondition(store.perform(.toggle(id: first.id)))
+        precondition(store.snapshot.sky.count == 7 && store.snapshot.sky.last?.stars.count == 1)
         store.query = "MILK"
         precondition(store.snapshot.items.count == 1 && store.snapshot.items[0].done)
         var edit = store.edit(store.snapshot.items[0])!
@@ -102,6 +103,7 @@ struct StoreTests {
         precondition(edited.title == "Edited" && edited.done && edited.deadline == nil)
         store.endSearch()
         precondition(store.perform(.toggle(id: first.id)))
+        precondition(store.snapshot.sky.last?.count == 0)
         store.move(IndexSet(integer: 0), to: 2, in: store.snapshot.items)
         precondition(store.snapshot.items.map(\.id) == [second.id, first.id])
         precondition(store.perform(.delete(id: first.id)))

@@ -48,6 +48,18 @@ struct Draft: Identifiable, Codable, Equatable {
     }
 }
 
+struct Star: Decodable, Equatable {
+    let x: Int
+    let y: Int
+}
+
+struct SkyDay: Decodable, Equatable {
+    let date: String
+    let label: String
+    let count: Int
+    let stars: [Star]
+}
+
 enum Action: Encodable {
     case read
     case poll
@@ -128,6 +140,7 @@ struct Snapshot: Decodable {
     var items: [Todo] = []
     var openCount: Int = 0
     var completedCount: Int = 0
+    var sky: [SkyDay] = []
     var hit: UUID?
     var canUndo: Bool = false
     var undoReopens: [UUID] = []

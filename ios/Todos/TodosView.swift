@@ -357,7 +357,7 @@ struct TodosView: View {
         let view = snapshot.view
         let list = todoList(snapshot, open: open, completed: completed)
         return VStack(spacing: 0) {
-            header(view, open: snapshot.openCount, completed: snapshot.completedCount, projection: projection)
+            header(view, sky: snapshot.sky, open: snapshot.openCount, completed: snapshot.completedCount, projection: projection)
             if !phone { viewSwitcher }
             if searching { searchField }
             if phone {
@@ -550,7 +550,7 @@ struct TodosView: View {
         }
     }
 
-    private func header(_ view: TodoView, open: Int, completed: Int, projection: PhoneOutline.Projection?) -> some View {
+    private func header(_ view: TodoView, sky: [SkyDay], open: Int, completed: Int, projection: PhoneOutline.Projection?) -> some View {
         let current = view == store.snapshot.view
         let dueOnly = current && outline.dueOnly
         return HStack(alignment: phone ? .top : .center, spacing: 0) {
@@ -592,6 +592,7 @@ struct TodosView: View {
                 Button("Done") { withAnimation(animation) { editMode = .inactive } }
                     .bold().frame(minHeight: 44)
             } else if !current || !searching {
+                Constellation(days: sky).id(view)
                 if !phone && store.snapshot.canUndo && (!adding || title.isEmpty) {
                     Button(action: undo) {
                         Image(systemName: "arrow.uturn.backward").frame(width: 44, height: 44)
@@ -1282,5 +1283,104 @@ struct TodosView: View {
         title = ""
         quickDeadline = nil
         withAnimation(animation) { adding = false }
+    }
+}
+
+private struct Constellation: View {
+    let days: [SkyDay]
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var expanded = false
+    @State private var flash = 0
+
+    var body: some View {
+        if let today = days.last {
+            Button { expanded = true } label: {
+                VStack(spacing: 3) {
+                    KeyframeAnimator(initialValue: 1.0, trigger: flash) { progress in
+                        StarMap(day: today, progress: progress)
+                    } keyframes: { _ in
+                        MoveKeyframe(0.0)
+                        LinearKeyframe(1.0, duration: 0.45)
+                    }
+                    .frame(width: 72, height: 40)
+                    Text("\(today.count) today")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.iris)
+                        .contentTransition(.numericText())
+                }
+                .padding(.horizontal, 4)
+            }
+            .accessibilityLabel("Constellation, \(today.count) done today")
+            .accessibilityHint("Show the past seven days")
+            .onChange(of: today.count) { old, new in
+                if new > old && !reduced { flash += 1 }
+            }
+            .sheet(isPresented: $expanded) {
+                NavigationStack {
+                    List(days.reversed(), id: \.date) { day in
+                        HStack(spacing: 16) {
+                            StarMap(day: day).frame(width: 92, height: 48)
+                            Text(day.date == today.date ? "Today" : day.label)
+                            Spacer()
+                            Text("\(day.count) done").foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                    .navigationTitle("Last seven days")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { expanded = false }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct StarMap: View {
+    let day: SkyDay
+    var progress: Double = 1
+
+    var body: some View {
+        Canvas { context, size in
+            context.scaleBy(x: size.width / 100, y: size.height / 54)
+            func dot(_ p: CGPoint, _ radius: CGFloat, _ color: Color) {
+                let rect = CGRect(x: p.x-radius, y: p.y-radius, width: radius*2, height: radius*2)
+                context.fill(Path(ellipseIn: rect), with: .color(color))
+            }
+            for i in 0..<24 {
+                dot(CGPoint(x: 6+i*23%89, y: 5+i*37%44), 0.85, .white.opacity(0.4))
+            }
+            var previous: CGPoint?
+            for (i, star) in day.stars.enumerated() {
+                let p = CGPoint(x: star.x, y: star.y)
+                let t = i == day.stars.count-1 ? progress : 1
+                if let previous {
+                    var path = Path()
+                    path.move(to: previous)
+                    path.addLine(to: p)
+                    context.stroke(path.trimmedPath(from: 0, to: min(1,t*2)),
+                                   with: .color(Color(red: 0.68, green: 0.62, blue: 1)), lineWidth: 1.2)
+                }
+                previous = p
+                let r = (day.count > 10 ? 3.2 : 5.2) * min(1,t*2) + 4*sin(t * .pi)
+                let color: Color = i.isMultiple(of: 2) ? .white : Color(red: 1, green: 0.85, blue: 0.52)
+                dot(p, r*1.65, color.opacity(0.15))
+                var sparkle = Path()
+                for j in 0..<8 {
+                    let a = Double(j) * .pi/4
+                    let d = j.isMultiple(of: 2) ? r : r*0.34
+                    let q = CGPoint(x: p.x+d*cos(a), y: p.y+d*sin(a))
+                    if j == 0 { sparkle.move(to: q) } else { sparkle.addLine(to: q) }
+                }
+                sparkle.closeSubpath()
+                context.fill(sparkle, with: .color(color))
+            }
+        }
+        .background(Color(red: 0.145, green: 0.125, blue: 0.32))
+        .clipShape(RoundedRectangle(cornerRadius: 13))
+        .accessibilityHidden(true)
     }
 }

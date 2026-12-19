@@ -3,8 +3,10 @@ mod find;
 mod motion;
 mod pairing;
 mod reorder;
+mod sky;
 mod subtasks;
 mod sync;
+pub(crate) use sky::Sky;
 
 pub(crate) use about::show_about;
 pub(crate) use find::Find;
@@ -427,24 +429,25 @@ impl Todos {
                 .mb(px(15.))
                 .justify_between()
                 .child(
-                    row()
-                        .gap(px(10.))
+                    column()
                         .child(
                             div()
-                                .text_size(px(25.))
+                                .text_size(px(if narrow { 21. } else { 25. }))
                                 .font_weight(FontWeight::BOLD)
-                                .child("My todos"),
+                                .child(
+                                    self.store
+                                        .as_ref()
+                                        .map_or("My todos", |store| store.view().name()),
+                                ),
                         )
-                        .when(!self.list.items.is_empty(), |s| {
-                            s.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(c.quiet)
-                                    .mt(px(5.))
-                                    .child(format!("{open} open")),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c.quiet)
+                                .child(format!("{open} open")),
+                        ),
                 )
+                .child(self.sky_header(c, cx))
                 .when(quick.is_none(), |s| {
                     s.child(
                         row()
@@ -466,6 +469,7 @@ impl Todos {
                     )
                 }),
         );
+        let content = content.when(self.sky.expanded, |s| s.child(self.sky_week(c, narrow)));
         let body = if self.list.items.is_empty() && quick.is_none() {
             column()
                 .flex_1()
@@ -1176,6 +1180,11 @@ impl Render for Todos {
         } else {
             None
         };
+        if let Some(store) = &self.store
+            && self.sky.key != Some((store.view(), Local::now().date_naive()))
+        {
+            self.sky.update(store, false);
+        }
         self.motion_frame(selection, window, cx);
         let c = Colors::new(cx);
         let mut root = column()

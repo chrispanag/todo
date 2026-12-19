@@ -32,6 +32,14 @@ You can still drag onto the other tab, including from search results. On a touch
 
 The destination shows a checkmark and the current list stays open. The todo goes to the end of its section with its notes, deadline and completion status intact. Open the destination to see the last todo you moved. To put it back in its original spot, use **Undo** in the list it came from. Close search first if it's open.
 
+## Constellation
+
+Finish a top-level todo to light up a star in the header. Click or tap the constellation to see the last seven days. Personal and Work have separate skies. The drawing shows up to 24 stars and the count includes every completion still credited to that day.
+
+Reopening a todo in the same list on the same day removes its star. Undo reverses the original change even across midnight. A new pattern starts each local day. Turn on Reduce Motion to skip the animation.
+
+History starts when you upgrade. Each device records its own checkoffs, even when your todos sync. Existing completed todos, incoming sync changes and subtasks don't add stars.
+
 ## Drafts
 
 Todos saves unfinished work locally as you type. If you close the app, Quick Add or Details reopens with your draft when you return to that list. Personal and Work keep separate drafts. On iPhone and iPad, a Quick Add title also survives while you edit another todo.

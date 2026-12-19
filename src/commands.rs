@@ -25,13 +25,32 @@ impl Store {
         index: usize,
         before_publish: impl FnOnce(&List),
     ) -> Result<()> {
+        self.toggle_on(
+            list,
+            index,
+            chrono::Local::now().date_naive(),
+            before_publish,
+        )
+    }
+
+    pub(crate) fn toggle_on(
+        &mut self,
+        list: &mut List,
+        index: usize,
+        day: chrono::NaiveDate,
+        before_publish: impl FnOnce(&List),
+    ) -> Result<()> {
         let item = &list.items[index];
         let mut todo = item.todo.clone();
         todo.done = !todo.done;
-        let key = self.write(Some(item.key), Some(&todo))?;
+        let (key, changed) = self.write_toggle(item.key, &todo, day)?;
         // The Mac animation needs the old layout, but only on a successful write.
         before_publish(list);
         list.apply(key, Some(todo));
+        if changed && let Some(crate::model::Undo::Write { star_day, .. }) = list.history.last_mut()
+        {
+            *star_day = Some(day);
+        }
         Ok(())
     }
 

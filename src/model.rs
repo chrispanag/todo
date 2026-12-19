@@ -152,6 +152,7 @@ pub enum Undo {
         keys: Vec<Key>,
         before: Vec<Option<Todo>>,
         previous_selection: Option<Uuid>,
+        star_day: Option<NaiveDate>,
     },
     Move(Vec<Key>),
     Transfer {
@@ -401,6 +402,7 @@ impl List {
             keys,
             before,
             previous_selection,
+            star_day: None,
         });
     }
 

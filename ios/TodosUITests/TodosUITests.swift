@@ -151,6 +151,30 @@ final class TodosUITests: XCTestCase {
         add(attachment)
     }
 
+    func testConstellation() {
+        let app = launch()
+        app.buttons["New todo"].tap()
+        let title = app.textFields["Todo title"]
+        let finished = ["Book ferry", "Reserve room", "Pack bags", "Charge camera"]
+        for task in finished + ["Pick up film", "Call Maria"] {
+            title.typeText(task + "\n")
+        }
+        title.typeText("Water the plants")
+        app.buttons["Add & close"].tap()
+        for (index, task) in finished.enumerated() {
+            app.buttons["Complete " + task].tap()
+            XCTAssertTrue(app.buttons["Constellation, \(index + 1) done today"].waitForExistence(timeout: 4))
+        }
+        let sky = app.buttons["Constellation, 4 done today"]
+        capture("Constellation", app)
+        sky.tap()
+        let week = app.navigationBars["Last seven days"]
+        XCTAssertTrue(week.waitForExistence(timeout: 4))
+        week.buttons["Done"].tap()
+        app.buttons["Work"].tap()
+        XCTAssertTrue(app.buttons["Constellation, 0 done today"].waitForExistence(timeout: 4))
+    }
+
     func testDraftsSurviveRelaunchUntilSavedOrCancelled() {
         let app = launch()
         let title = app.textFields["Todo title"]

@@ -225,6 +225,7 @@ struct Snapshot<'a> {
     items: Vec<Row<'a>>,
     open_count: usize,
     completed_count: usize,
+    sky: Vec<crate::storage::SkyDay>,
     hit: Option<Uuid>,
     can_undo: bool,
     undo_reopens: Vec<Uuid>,
@@ -304,7 +305,7 @@ impl Session {
             Action::ToggleCompleted {} => self.list.toggle_completed(),
             Action::PreviewOther {} => {
                 let preview = self.store.preview_other(&self.other_list)?;
-                return Self::snapshot(&preview, self.store.view().other(), None, None, now);
+                return self.snapshot(&preview, self.store.view().other(), None, None, now);
             }
             Action::SwitchView { view } => {
                 reveal = self
@@ -385,7 +386,8 @@ impl Session {
             }
             Action::Toggle { id } => {
                 let i = self.index(id)?;
-                self.store.toggle(&mut self.list, i, |_| {})?;
+                self.store
+                    .toggle_on(&mut self.list, i, now.date(), |_| {})?;
                 reveal = self.list.selected_id();
             }
             Action::Delete { id } => {
@@ -442,10 +444,11 @@ impl Session {
             results.step(step);
             results
         });
-        Self::snapshot(&self.list, self.store.view(), results, reveal, now)
+        self.snapshot(&self.list, self.store.view(), results, reveal, now)
     }
 
     fn snapshot(
+        &self,
         list: &List,
         view: TodoView,
         results: Option<SearchResults>,
@@ -483,6 +486,7 @@ impl Session {
             hit,
             open_count,
             completed_count,
+            sky: self.store.sky(view, now.date()).unwrap_or_default(),
             items,
             can_undo: !list.history.is_empty(),
             undo_reopens: list.subtasks_reopened_by_undo(),
