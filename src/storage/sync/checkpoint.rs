@@ -4,8 +4,9 @@ use super::crypto::Position;
 use super::{State, Upload};
 use crate::model::portable::PortableSnapshot;
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, params};
 
+#[derive(Default)]
 pub(super) struct Checkpoint {
     pub position: Position,
     pub base: State,
@@ -13,25 +14,26 @@ pub(super) struct Checkpoint {
 }
 
 impl Checkpoint {
-    // Create a checkpoint only on explicit enrollment. An existing checkpoint
-    // must match this account and key, even when its cursor is still zero.
-    pub fn init(db: &mut Connection, scope: &[u8]) -> Result<()> {
-        ensure!(scope.len() == 32, "invalid sync scope");
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if super::enrolled(&tx)? {
-            let matches: bool = tx.query_row(
-                "SELECT scope=?1 FROM sync_checkpoint WHERE singleton=1",
-                [scope],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                matches,
-                "sync checkpoint belongs to a different account or key"
-            );
-            Self::read(&tx)?;
-            tx.commit()?;
-            return Ok(());
-        }
+    pub fn check_scope(db: &Connection, scope: &[u8]) -> Result<()> {
+        let matches: bool = db.query_row(
+            "SELECT scope=?1 FROM sync_checkpoint WHERE singleton=1",
+            [scope],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            matches,
+            "sync checkpoint belongs to a different account or key"
+        );
+        Ok(())
+    }
+
+    // Only after validating the first history. Roll enrollment back together
+    // with the initial merge if installation fails.
+    pub fn init(tx: &Transaction<'_>, scope: &[u8]) -> Result<()> {
+        ensure!(
+            !super::enrolled(tx)?,
+            "another worker enrolled this database"
+        );
         tx.execute_batch(
             "CREATE TABLE sync_checkpoint (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -58,7 +60,6 @@ impl Checkpoint {
                 ON CONFLICT(todo_id) DO UPDATE SET revision=excluded.revision;
              UPDATE change_tracking SET outline_pending=1 WHERE EXISTS(SELECT 1 FROM todos);",
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -79,14 +80,7 @@ impl Checkpoint {
         let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         let cursor = usize::try_from(row.get::<_, i64>(0)?)?;
         let snapshot: PortableSnapshot = serde_json::from_slice(row.get_ref(1)?.as_blob()?)?;
-        let mut base = State::default();
-        for t in snapshot.todos() {
-            base.rows.insert(t.id, Some(t.clone()));
-        }
-        for &id in snapshot.deleted() {
-            base.rows.insert(id, None);
-        }
-        base.outline = snapshot.outline().to_vec();
+        let base = State::from_snapshot(&snapshot);
         let upload = match row.get::<_, Option<Vec<u8>>>(2)? {
             None => None,
             Some(bytes) => {
@@ -124,13 +118,13 @@ impl Checkpoint {
         Ok(())
     }
 
-    pub fn advance(tx: &Transaction<'_>, position: Position, base: &State) -> Result<()> {
+    pub fn advance(tx: &Transaction<'_>, position: Position, baseline: &[u8]) -> Result<()> {
         let changed = tx.execute(
             "UPDATE sync_checkpoint SET cursor=?1,baseline=?2,previous=?3,batch=NULL,receipts=NULL
              WHERE cursor < ?1",
             params![
                 i64::try_from(position.cursor)?,
-                serde_json::to_vec(&base.snapshot()?)?,
+                baseline,
                 position.previous.as_slice()
             ],
         )?;

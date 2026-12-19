@@ -8,10 +8,66 @@ use rusqlite::{OptionalExtension, Transaction, params};
 pub(super) fn install(
     store: &Store,
     tx: &Transaction<'_>,
+    local: &State,
     merged: &State,
     remote: &State,
 ) -> Result<()> {
     let snapshot = merged.snapshot()?;
+    // A content edit need not re-read and rewrite every position or validate
+    // the unchanged SQLite hierarchy again. Validate the merge before writes.
+    if local.outline == merged.outline {
+        for (id, value) in &merged.rows {
+            if local.rows.get(id) == Some(value) {
+                continue;
+            }
+            if let Some(todo) = value {
+                let changed = tx.execute(
+                    "UPDATE todos SET title=?2, description=?3, deadline=?4, done=?5,
+                     revision=revision+1 WHERE id=?1 AND deleted=0",
+                    params![
+                        id,
+                        todo.title,
+                        todo.description,
+                        todo.deadline
+                            .map(|d| serde_json::to_string(&d))
+                            .transpose()?,
+                        todo.done
+                    ],
+                )?;
+                ensure!(changed == 1, "missing local todo");
+            } else {
+                tx.execute(
+                    "INSERT INTO todos(id,title,description,done,deleted) VALUES(?1,'','',0,1)",
+                    [id],
+                )?;
+            }
+        }
+    } else {
+        install_outline(store, tx, &snapshot)?;
+    }
+    // Only queued rows can need acknowledgement.
+    let pending = tx
+        .prepare("SELECT todo_id FROM pending_changes")?
+        .query_map([], |row| row.get::<_, uuid::Uuid>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut clear = tx.prepare("DELETE FROM pending_changes WHERE todo_id=?1")?;
+    for id in pending {
+        if remote.rows.get(&id) == merged.rows.get(&id) {
+            clear.execute([id])?;
+        }
+    }
+    tx.execute(
+        "UPDATE change_tracking SET outline_pending=?1",
+        [snapshot.outline() != remote.outline],
+    )?;
+    Ok(())
+}
+
+fn install_outline(
+    store: &Store,
+    tx: &Transaction<'_>,
+    snapshot: &crate::model::portable::PortableSnapshot,
+) -> Result<()> {
     tx.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
     for id in snapshot.deleted() {
         tx.execute(
@@ -51,17 +107,8 @@ pub(super) fn install(
     }
     check_hierarchy(tx)?;
     ensure!(
-        store.portable_snapshot()? == snapshot,
+        store.portable_snapshot()? == *snapshot,
         "pull did not reproduce snapshot"
     );
-    for (id, value) in &merged.rows {
-        if remote.rows.get(id) == Some(value) {
-            tx.execute("DELETE FROM pending_changes WHERE todo_id=?1", [id])?;
-        }
-    }
-    tx.execute(
-        "UPDATE change_tracking SET outline_pending=?1",
-        [snapshot.outline() != remote.outline],
-    )?;
     Ok(())
 }

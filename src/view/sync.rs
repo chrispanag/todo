@@ -4,7 +4,7 @@ use todolist::cloudkit::{Environment, automatic, manual};
 
 impl Todos {
     pub(crate) fn start_automatic_sync(&self, cx: &mut Context<Self>) {
-        if manual::environment().is_none() || std::env::var_os("TODOLIST_DATA_DIR").is_some() {
+        if !manual::local_sync_available() {
             return;
         }
         automatic::register_mac();
@@ -49,17 +49,83 @@ impl Todos {
         .detach();
     }
 
+    pub(super) fn sync_settings(
+        &mut self,
+        _: &SyncSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = &self.store else { return };
+        let status = match automatic::status(store) {
+            Ok(status) => status,
+            Err(error) => {
+                drop(window.prompt(
+                    PromptLevel::Info,
+                    "Couldn’t read sync settings",
+                    Some(&error.to_string()),
+                    &["OK"],
+                    cx,
+                ));
+                return;
+            }
+        };
+        let Some(paused) = status.paused else {
+            drop(window.prompt(
+                PromptLevel::Info,
+                "iCloud Sync",
+                Some(&status.detail),
+                &["OK"],
+                cx,
+            ));
+            return;
+        };
+        let label = if paused {
+            "Resume Automatic Sync"
+        } else {
+            "Pause Automatic Sync"
+        };
+        let choice = window.prompt(
+            PromptLevel::Info,
+            "iCloud Sync",
+            Some(&status.detail),
+            &[PromptButton::cancel("Done"), PromptButton::ok(label)],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if choice.await != Ok(1) {
+                return;
+            }
+            _ = this.update_in(cx, |this, window, cx| {
+                let Some(store) = &this.store else { return };
+                if let Err(error) = store.set_sync_paused(!paused) {
+                    drop(window.prompt(
+                        PromptLevel::Info,
+                        "Couldn’t save sync settings",
+                        Some(&error.to_string()),
+                        &["OK"],
+                        cx,
+                    ));
+                } else {
+                    this.sync_on_activation = paused;
+                    this.sync_issue = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn sync_now(&mut self, _: &SyncNow, window: &mut Window, cx: &mut Context<Self>) {
-        if self.syncing {
+        if self.syncing || !manual::local_sync_available() {
             return;
         }
         let detail = match manual::environment() {
             None => return,
             Some(Environment::Development) => {
-                "This merges your encrypted test lists in the development container and keeps them in sync automatically while Todos is open."
+                "This merges your encrypted test lists in the development container. This enables automatic sync unless paused. If older history exists, import it only if you trust this iCloud account. Update all devices first."
             }
             Some(Environment::Production) => {
-                "This merges Personal and Work, including deletions, with your encrypted iCloud history and keeps them in sync while Todos is open."
+                "This merges Personal and Work, including deletions, with your encrypted iCloud history. This enables automatic sync unless paused. If older history exists, import it only if you trust this iCloud account. Update all devices first."
             }
         };
         let confirm = window.prompt(

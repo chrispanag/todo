@@ -30,6 +30,13 @@ pub struct Store {
     known_drafts: HashMap<(TodoView, bool), String>,
 }
 
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(|e| e.sqlite_error_code())
+        == Some(ErrorCode::DatabaseBusy)
+}
+
 fn data_dir() -> PathBuf {
     env::var_os("TODOLIST_DATA_DIR")
         .map(PathBuf::from)
@@ -60,6 +67,15 @@ impl Store {
         let mut store = Self::local()?;
         store.view = view;
         Ok(store)
+    }
+
+    /// Use a separate worker connection to wait for the current writer.
+    /// The window retries its own revision-checked transaction afterwards.
+    pub fn wait_for_writer(mut self) -> Result<()> {
+        self.db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?
+            .rollback()?;
+        Ok(())
     }
 
     pub fn local_window() -> Result<Self> {

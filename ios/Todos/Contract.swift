@@ -65,6 +65,8 @@ enum Action: Encodable {
     case validate(draft: Draft)
     case subtask(title: String)
     case settings
+    case syncStatus
+    case pauseSync(paused: Bool)
     case protect(draft: Draft)
     case discard(editing: Bool)
     case save(draft: Draft, asNew: Bool = false)

@@ -13,7 +13,7 @@ Pairing saves a shared key for encrypted sync. Both devices keep their existing 
 
 Invitations expire in the app after five minutes. If you switch away from the Mac window, generate a fresh invitation. Keep both parts private. Anyone who records both can recover the key even after the app stops accepting the invitation. Closing the window cannot revoke a copied key.
 
-The [pairing code](src/pairing.rs) uses Argon2id with a fresh salt and a random 12-character code to derive a wrapping key. The QR contains an authenticated, encrypted copy of the sync key. Pairing works offline. On Mac, Todos uses the default Keychain. On iOS, the item is [available only while unlocked on that device](https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly). Todos refuses to replace a different key. Key rotation and recovery are not available yet.
+The [pairing code](src/pairing.rs) uses Argon2id with a fresh salt and a random 12-character code to derive a wrapping key. The QR contains an authenticated, encrypted copy of the sync key. Version 2 invitations authenticate the CloudKit environment and container. Update both apps and regenerate older QR codes. Existing pairings remain valid. Pairing works offline. On Mac, Todos uses the default Keychain. On iOS, the item is [available only while unlocked on that device](https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly). Todos refuses to replace a different key. After a failed first sync, iOS can [verify a corrected key](#upgrading-and-recovering-first-sync) and keep it separately. This does not rotate an established key.
 
 ## Personal and Work
 
@@ -208,21 +208,27 @@ The [Mac signing helper](packaging/cloudkit.py) checks the profile, selects a ma
 
 ### First exchange
 
-Use the same iCloud account and environment on both devices. Development builds use a separate `Todos Development` directory and Keychain service. Leave `TODOLIST_DATA_DIR` unset for this test because it overrides the Mac data directory. Pair the two development builds with each other, even if the local builds were already paired.
+Use the same iCloud account and environment on both devices. Development builds use a separate `Todos Development` directory and Keychain service. Setting `TODOLIST_DATA_DIR` disables manual and automatic sync on Mac. Leave it unset for this test. Pair the two development builds with each other, even if the local builds were already paired.
 
 1. Add a sample Personal todo on the Mac and a Work todo on the iPhone.
 2. Choose **Todos → Sync Now…** on the Mac, then **More options → Sync Now…** on the iPhone, and confirm once on each device. The Mac should pick up the iPhone edit automatically.
 3. Edit the same title offline on both devices, reconnect and wait for both apps to catch up. Check that the first title stays on the original and the competing edit appears once as a conflict copy.
 4. Inspect the private development database in [CloudKit Console](https://icloud.developer.apple.com/). Expect only the [head and encrypted batches](#native-cloudkit-transport). Retry a sync without edits and check that the head stays unchanged.
 
+### Upgrading and recovering first sync
+
+Update all devices before syncing. If you have version 1 history, first run **Sync Now** on the updated Mac. Confirm only if the iCloud account and environment are the ones you used previously. Older batches authenticate the shared key and the chain but cannot prove which account created them. The Mac appends an authenticated version 2 record that binds that chain to this account. Older clients cannot read the upgraded history.
+
+If the first sync fails because an iPhone or iPad has the wrong key, run **Sync Now** on the Mac that owns the history. On iOS, open **Pair with Mac → Recover failed first sync**, scan a fresh invitation from that Mac and choose **Verify with iCloud**. This separate recovery action reads and verifies the history before saving an account-specific key in Keychain. It preserves the original key, local todos, drafts and pending edits. Run **Sync Now** on iOS to finish. Recovery refuses an empty or unbound history and any checkpoint with accepted changes. If two devices raced to make the first upload, recovery can replace the queued ciphertext only after authenticating a different winner at slot zero. Local edits remain queued.
+
 ### Automatic sync
 
-Once each device has a sync checkpoint, the [scheduler](src/cloudkit/automatic.rs) watches for committed changes in either list. Existing development devices that already synced need no extra setup. Opening a pairing invitation does not enroll a new device. **Sync Now** remains available for an immediate pass.
+Once each device has a sync checkpoint, the [scheduler](src/cloudkit/automatic.rs) watches for committed changes in either list. Opening a pairing invitation does not enroll a new device. Open **Sync Settings** in the Todos menu on Mac or More options on iOS to check the environment, pending changes, conflict copies and last successful sync in this session. The pending count includes one change for a queued list reorder. Pausing stops new automatic passes on this device, including background notifications. An active pass can finish. **Sync Now** remains available while paused. Resuming preserves the queue and pairing.
 
-- While the Mac app is running and while iOS is active, a 400 ms timer checks the local queue. A saved edit, activation or silent push requests a pass. Drafts stay on the device.
+- While the Mac app is running and while iOS is active, a 400 ms timer checks the local queue. Rapid saves are combined across both lists. Private draft saves and preference changes leave the upload timer alone. A foreground upload waits for 400 ms of quiet after detecting changes, with a two-second cap from the first observed change. Edits arriving during an upload stay queued for the next batch. Activation, silent pushes and Sync Now bypass the quiet period. Drafts stay on the device.
 - A [private zone subscription](https://developer.apple.com/documentation/cloudkit/ckrecordzonesubscription) sends a silent hint. Each device fetches and authenticates the encrypted history. No todo contents or pairing keys go in a notification. Both devices need internet access. No local network permission is needed.
-- To catch missed notifications, the apps check iCloud at one- to two-second intervals for about a minute after activity. Checks slow to six and eventually twenty seconds when idle. Failures use exponential backoff and respect CloudKit retry delays. Pending edits survive restarts.
-- [Background delivery](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app) depends on iOS. An unlocked phone can fetch changes after a silent push. When the Keychain is locked or iOS delays delivery, the next foreground pass catches up. The Mac app must be running.
+- To catch missed notifications, the apps check iCloud every five to ten seconds after activity. Checks slow to thirty and eventually sixty seconds when idle. Failures use exponential backoff and respect CloudKit retry delays. Pending edits survive restarts.
+- [Background delivery](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app) depends on iOS. An unlocked phone can fetch changes after a silent push. The worker has a twenty-second network budget. On timeout it cancels outstanding batch operations and leaves unconfirmed uploads available for the next sync. When the Keychain is locked or iOS delays delivery, the next foreground pass catches up. The Mac app must be running.
 
 To return to local builds set `TODOS_CLOUDKIT = Off` and rebuild. This leaves the separate development database in place.
 
@@ -285,7 +291,7 @@ Opening the engine requires the existing Keychain key. First enrollment queues e
 
 The [async transport interface](src/storage/sync/transport.rs) has two network operations.
 
-- `fetch(cursor)` returns a contiguous page of encrypted batches starting at that position, plus the next free position in the history. The engine verifies pages up to the first observed head before committing a pull.
+- `fetch(cursor)` returns a contiguous page of encrypted batches or an encrypted snapshot covering a retired position, plus the next free position in the history. The engine verifies pages up to the first observed head before committing a pull.
 - `append(cursor, ciphertext)` conditionally writes one immutable batch and advances the head atomically. An identical retry succeeds. When a different batch occupies the slot, the engine pulls, merges and retries. The engine reads the slot back before acknowledging it. Each pass makes at most eight append attempts.
 
 The adapter must fail requests if the account changes. It owns provider-specific tokens, authentication and network errors. The caller schedules another pass after a failure. No SQLite transaction spans a transport call. The [transport tests](src/storage/tests/sync/transport.rs) exercise partial downloads, ambiguous responses, account changes and concurrent edits.
@@ -299,7 +305,17 @@ The [Rust adapter](src/cloudkit.rs) calls the same [Objective-C implementation](
 | `TodosHead` | `head` | `nextCursor` (Int64), the next free position |
 | `TodosBatch` | `batch-0`, `batch-1`, … | `ciphertext` (Bytes) up to 512 KiB, otherwise `ciphertextAsset` (Asset) |
 
-The adapter reads up to 16 consecutive IDs in each page. It rejects missing batches and truncated histories. A write saves the fetched head and a new batch together using [atomic changes and server change tags](https://developer.apple.com/documentation/cloudkit/ckrecordzone/capabilities-swift.struct/atomic). If another device claims the position first, the adapter reads it back to distinguish an identical retry from a conflict. Large batches use [assets](https://developer.apple.com/documentation/cloudkit/ckasset) so the encrypted payload stays outside the [record size limit](https://developer.apple.com/documentation/cloudkit/ckrecord).
+The adapter reads up to 16 consecutive IDs in each page. Before appending to an existing history, the engine compares the preceding authentication tag with its checkpoint, using the encrypted snapshot for retired slots. CloudKit uses the same head record and change tag for the conditional save. This blocks stale writes even if a replaced history has the same length. It rejects missing batches and truncated histories. A write saves the fetched head and a new batch together using [atomic changes and server change tags](https://developer.apple.com/documentation/cloudkit/ckrecordzone/capabilities-swift.struct/atomic). If another device claims the position first, the adapter reads it back to distinguish an identical retry from a conflict. Large batches use [assets](https://developer.apple.com/documentation/cloudkit/ckasset) so the encrypted payload stays outside the [record size limit](https://developer.apple.com/documentation/cloudkit/ckrecord).
+
+### Encrypted history compaction
+
+**Update every paired device before enabling this build.** Older versions cannot catch up from a retired position. An updated device resumes from its existing local checkpoint. Conflict handling stays automatic, including for edits that were offline during compaction.
+
+After 64 new batches, a foreground pass [verifies the history](src/storage/sync/compaction.rs) against its committed snapshot and final authentication tag. It encrypts both lists, their order, deletion markers and one 16-byte authentication tag per historical batch. The tags let a returning device verify its prefix and recognize an upload even if its response was lost. This reduces historical payloads and record count. Tags and deletion markers still grow with use.
+
+CloudKit atomically replaces `batch-0`, checks the head and deletes up to 128 covered records per pass. Cleanup of a larger backlog resumes on subsequent passes. The logical cursor never resets. No new CloudKit fields are needed. A competing write aborts the replacement. Readers authenticate the snapshot against the account and key, then verify any newer batches before committing local changes. If a snapshot arrives during a download, the reader checks that it includes the prefix already verified and continues from that snapshot. Background notifications skip maintenance. Failed compaction retries independently during foreground sync, starting after one minute and doubling up to an hour. This timer survives reconnections within the app session. Longer CloudKit retry delays take precedence.
+
+Run `cargo test --locked --lib storage::tests::sync::compaction` for offline edits, interrupted cleanup and lost replies.
 
 Run `cargo test --locked --lib cloudkit` to exercise native operations with a [test database](src/cloudkit/Fake.m), including an encrypted exchange between two SQLite stores. These tests use no iCloud account.
 
@@ -333,7 +349,7 @@ The test harness uses isolated keys for each shared history. A pairing test tran
 
 The [batch codec](src/storage/sync/crypto.rs) encrypts the complete change list, including IDs, deletions and list structure, with [RustCrypto XChaCha20-Poly1305](https://docs.rs/chacha20poly1305/0.11.0/chacha20poly1305/). Each new batch uses a [random 24-byte nonce](https://doc.libsodium.org/secret-key_cryptography/aead/chacha20-poly1305/xchacha20-poly1305_construction). The wire format is a version byte, nonce, ciphertext and 16-byte authentication tag. The relay can observe batch lengths, order and retries.
 
-Version 2 authenticates the protocol name, version, zero-based position, preceding tag (all zeros for the first batch) and exact UTF-8 bytes of the history identifier. All devices must use the same canonical identifier for the same account, container and zone. The identifier stays local. Clients reject version 1 batches because they lack this binding.
+Version 2 authenticates the protocol name, version, zero-based position, preceding tag (all zeros for the first batch) and exact UTF-8 bytes of the history identifier. All devices must use the same canonical identifier for the same account, container and zone. The identifier stays local. Version 1 batches are accepted only as a verified prefix followed by an authenticated version 2 record. Automatic sync never creates this binding for an unread legacy prefix. A confirmed manual import can append an empty scoped batch and reads it back before installing any legacy changes. A version 1 batch after version 2 is rejected.
 
 Each client verifies the batch before decoding it. A wrong key, altered batch, replay from another history or position, or splice onto a different prefix aborts the pull. A relay can still withhold updates or keep two devices on separate valid histories. The shared key does not identify which device wrote a batch.
 
@@ -343,11 +359,11 @@ Run the [encryption tests](src/storage/tests/sync/encryption.rs) with `cargo tes
 
 Each enrolled device saves a [checkpoint](src/storage/sync/checkpoint.rs) in its SQLite database. It records the next relay position, previous authentication tag, last accepted snapshot and, while an upload is in flight, the encrypted batch and local receipts. The device commits the request before sending it. Retries reuse the exact ciphertext, including after a restart.
 
-After a restart, the device checks the reserved relay position. If the position is empty, the device retries the saved bytes. If those bytes are already there, it acknowledges only matching revisions and keeps newer edits pending. If another batch took that position, the client merges the latest local changes against the saved snapshot and the new relay history.
+After a restart, the device checks the reserved relay position. If the position is empty, the device retries the saved bytes. For a version 1 outbox entry, it first verifies the old ciphertext and durably re-encrypts the same changes under version 2 with the original receipts. If those bytes are already there, it acknowledges only matching revisions and keeps newer edits pending. If another batch took that position, the client merges the latest local changes against the saved snapshot and the new relay history.
 
 The client commits the cursor, baseline, acknowledgements and any downloaded edits together. The [recovery tests](src/storage/tests/sync/recovery.rs) close the SQLite connection and discard the client before resuming from disk. Run them with `cargo test --locked --lib storage::tests::sync::recovery`.
 
-Only opening the engine creates the checkpoint table. Local todos and the baseline snapshot remain plaintext. The transport must retain the append-only history across client restarts.
+Opening the engine leaves a new database provisional. The first successful pull creates the checkpoint in the same transaction as the initial install, or after verifying that the remote history is empty. Failed downloads and authentication errors leave a fresh store unenrolled. Local todos and the baseline snapshot remain plaintext. The transport must retain the authenticated history or a covering snapshot and its suffix across client restarts.
 
 ## Checks
 

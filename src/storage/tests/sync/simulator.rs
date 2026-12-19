@@ -81,7 +81,8 @@ impl Device {
     }
 
     pub fn open(dir: TempDir, key: SyncKey) -> Result<Self> {
-        let engine = SyncEngine::with_key(Store::open(dir.path())?, SCOPE, &key)?;
+        let mut engine = SyncEngine::with_key(Store::open(dir.path())?, SCOPE, &key)?;
+        engine.enroll_fixture()?;
         Ok(Self { engine, dir, key })
     }
 
@@ -125,5 +126,32 @@ fn paired_keys_exchange_encrypted_changes_both_ways() -> Result<()> {
         mac.store.read_view(TodoView::Work)?[0].todo.title,
         "From phone"
     );
+    Ok(())
+}
+
+#[test]
+fn three_offline_edits_converge_after_restart_without_duplicate_copies() -> Result<()> {
+    let (mut mac, mut phone, mut relay) = Device::pair()?;
+    let mut tablet = Device::new(mac.key.clone())?;
+    mac.store.add_title(TodoView::Personal, "Original")?;
+    mac.sync(&mut relay)?;
+    for (device, title) in [
+        (&mut mac, "Mac"),
+        (&mut phone, "Phone"),
+        (&mut tablet, "Tablet"),
+    ] {
+        device.sync(&mut relay)?;
+        let key = device.store.load()?[0].key;
+        device.store.write(Some(key), Some(&todo(title)))?;
+        device.prepare()?.unwrap();
+    }
+    mac.sync(&mut relay)?;
+    phone.sync(&mut relay)?;
+    tablet = tablet.restart()?;
+    tablet.sync(&mut relay)?;
+    super::converge(&mut mac, &mut phone, &mut relay)?;
+    super::converge(&mut phone, &mut tablet, &mut relay)?;
+    assert_eq!(mac.store.sync_counts()?, (0, 2));
+    assert_eq!(mac.store.load()?.len(), 3);
     Ok(())
 }

@@ -19,6 +19,7 @@ static NSError *Error(CKErrorCode code) {
 @property(nonatomic, strong) NSURL *lastUpload;
 @property(nonatomic, strong) CKRecordZoneSubscription *subscription;
 @property(nonatomic) NSUInteger saves;
+@property(nonatomic, strong) CKModifyRecordsOperation *stalled;
 @end
 
 @implementation TDFakeCloud
@@ -75,6 +76,10 @@ static NSError *Error(CKErrorCode code) {
 }
 
 - (void)addOperation:(CKDatabaseOperation *)operation {
+    if ([self.fault isEqual:@"stall-save"]) {
+        self.stalled = (id)operation;
+        return;
+    }
     // Defer completion to exercise the lifetime of the Rust sender and data.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         if ([operation isKindOfClass:CKFetchRecordsOperation.class]) {
@@ -84,20 +89,36 @@ static NSError *Error(CKErrorCode code) {
                 if (![self.fault isEqual:@"gap"]) results[key] = self.records[key];
             }
             if ([self.fault isEqual:@"switch-during-read"]) self.fault = @"switch";
-            fetch.fetchRecordsCompletionBlock(results, nil);
+            fetch.fetchRecordsCompletionBlock(results, results.count == fetch.recordIDs.count
+                ? nil : Error(CKErrorPartialFailure));
             return;
         }
         CKModifyRecordsOperation *save = (id)operation;
         CKRecord *head = save.recordsToSave.firstObject;
         CKRecord *batch = save.recordsToSave.lastObject;
+        BOOL compact = save.recordIDsToDelete.count > 0;
+        if (compact) {
+            if (![batch.recordID.recordName isEqual:@"batch-0"] ||
+                ![head[@"nextCursor"] isEqual:self.records[head.recordID][@"nextCursor"]] ||
+                [self.fault isEqual:@"compact-race"]) {
+                save.modifyRecordsCompletionBlock(nil, nil, Error(CKErrorServerRecordChanged));
+                return;
+            }
+            for (CKRecordID *key in save.recordIDsToDelete) {
+                if (!self.records[key] || [key isEqual:batch.recordID] || [key isEqual:head.recordID]) {
+                    save.modifyRecordsCompletionBlock(nil, nil, Error(CKErrorUnknownItem));
+                    return;
+                }
+            }
+        }
         if (!save.atomic || save.savePolicy != CKRecordSaveIfServerRecordUnchanged ||
-            save.recordsToSave.count != 2 || save.recordIDsToDelete.count ||
+            save.recordsToSave.count != 2 ||
             ![head.recordID.zoneID isEqual:self.zoneID] || ![batch.recordID.zoneID isEqual:self.zoneID] ||
             ![self.zoneID.zoneName isEqual:@"TodosSyncV1"] || ![head.recordType isEqual:@"TodosHead"] ||
             ![head.recordID.recordName isEqual:@"head"] || ![batch.recordType isEqual:@"TodosBatch"] ||
             (![batch.allKeys isEqual:@[@"ciphertext"]] && ![batch.allKeys isEqual:@[@"ciphertextAsset"]]) ||
             ![head.allKeys isEqual:@[@"nextCursor"]] ||
-            self.records[batch.recordID]) {
+            (!compact && self.records[batch.recordID])) {
             save.modifyRecordsCompletionBlock(nil, nil, Error(CKErrorInvalidArguments));
             return;
         }
@@ -115,6 +136,7 @@ static NSError *Error(CKErrorCode code) {
             [self.assets addObject:url];
             batch[@"ciphertextAsset"] = [[CKAsset alloc] initWithFileURL:url];
         }
+        [self.records removeObjectsForKeys:save.recordIDsToDelete ?: @[]];
         self.records[head.recordID] = head;
         if ([self.fault isEqual:@"race"]) {
             batch[@"ciphertext"] = [@"winner" dataUsingEncoding:NSUTF8StringEncoding];
@@ -131,7 +153,7 @@ static NSError *Error(CKErrorCode code) {
             save.modifyRecordsCompletionBlock(nil, nil, Error(CKErrorNetworkFailure));
             return;
         }
-        save.modifyRecordsCompletionBlock(save.recordsToSave, nil, nil);
+        save.modifyRecordsCompletionBlock(save.recordsToSave, save.recordIDsToDelete, nil);
     });
 }
 @end
@@ -151,6 +173,14 @@ TDCloudSession *todos_cloud_fake_session(TDFakeCloud *cloud) NS_RETURNS_RETAINED
 
 void todos_cloud_fake_fault(TDFakeCloud *cloud, NSString *fault) {
     cloud.fault = fault;
+}
+
+bool todos_cloud_fake_finish_cancelled(TDFakeCloud *cloud) {
+    CKModifyRecordsOperation *op = cloud.stalled;
+    cloud.stalled = nil;
+    if (!op) return false;
+    op.modifyRecordsCompletionBlock(nil, nil, Error(CKErrorOperationCancelled));
+    return op.cancelled;
 }
 
 bool todos_cloud_fake_upload_removed(TDFakeCloud *cloud) {

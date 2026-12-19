@@ -53,6 +53,7 @@ private struct Request: Encodable {
 
 private struct StoreError: LocalizedError {
     let message: String
+    var busy = false
     var errorDescription: String? { message }
 }
 
@@ -85,10 +86,11 @@ private final class Session: Sendable {
         let data = try JSONEncoder().encode(Request(action: action, query: query, hit: hit))
         var result: UnsafeMutablePointer<CChar>?
         let request = String(decoding: data, as: UTF8.self)
-        let error = handle.withLockUnchecked { todos_run($0, request, &result) }
+        var busy = false
+        let error = handle.withLockUnchecked { todos_run($0, request, &busy, &result) }
         if let error {
             defer { todos_free(error) }
-            throw StoreError(message: String(cString: error))
+            throw StoreError(message: String(cString: error), busy: busy)
         }
         guard let result else { throw StoreError(message: "No response from Todos.") }
         defer { todos_free(result) }
@@ -121,6 +123,8 @@ final class TodoStore {
     // A window can have one Quick Add and one edit in progress. Never
     // carry a deferred write across a successful save, discard or switch.
     @ObservationIgnored private var pendingDrafts: [Bool: Draft] = [:]
+    private(set) var waitingForWriter = false
+    @ObservationIgnored private var draftGeneration = 0
     private(set) var snapshot = Snapshot()
     private(set) var otherSnapshot: Snapshot?
     private(set) var loadError: String?
@@ -140,7 +144,7 @@ final class TodoStore {
     func endSearch() { search(nil, preferred: nil) }
 
     private func search(_ text: String?, preferred: UUID?) {
-        guard let session else { return }
+        guard !waitingForWriter, let session else { return }
         do {
             snapshot = try session.run(.read, query: text, hit: preferred)
             searchText = text
@@ -157,6 +161,22 @@ final class TodoStore {
     private(set) var syncing = false
     private(set) var syncIssue: String?
     var syncAvailable: Bool { TodoCommands.syncMode != 0 && folder == TodoCommands.directory }
+
+    struct SyncStatus: Decodable {
+        let detail: String
+        let paused: Bool?
+    }
+
+    func syncStatus() throws -> SyncStatus {
+        guard syncAvailable, let session else { throw StoreError(message: "Sync unavailable.") }
+        return try session.run(.syncStatus)
+    }
+
+    func pauseSync(_ paused: Bool) throws {
+        guard syncAvailable, let session else { throw StoreError(message: "Sync unavailable.") }
+        let _: Bool = try session.run(.pauseSync(paused: paused))
+        syncIssue = nil
+    }
 
     func syncIfDue(activated: Bool) async {
         guard syncAvailable, !syncing, session?.syncDue(activated: activated) == true else { return }
@@ -211,7 +231,7 @@ final class TodoStore {
     // release, and publish both snapshots together once the slide finishes.
     // Lend the session exclusively so no command can target the wrong list.
     func beginSwipeSwitch() -> Task<@MainActor () -> Bool, Never>? {
-        guard let session, let target = otherSnapshot?.view, target != snapshot.view else { return nil }
+        guard !waitingForWriter, let session, let target = otherSnapshot?.view, target != snapshot.view else { return nil }
         guard flushDrafts() else { return nil }
         self.session = nil
         return Task.detached(priority: .userInitiated) { [self] in
@@ -273,6 +293,7 @@ final class TodoStore {
     @discardableResult
     func protect(_ draft: Draft, autosave: Bool = false) -> Bool {
         guard let session else { return false }
+        if autosave { draftGeneration &+= 1 }
         let editing = draft.original != nil
         if autosave && pendingDrafts[editing] != nil {
             pendingDrafts[editing] = draft
@@ -305,7 +326,7 @@ final class TodoStore {
     }
 
     func discard(editing: Bool) -> Bool {
-        guard let session else { return false }
+        guard !waitingForWriter, let session else { return false }
         do {
             let saved: Bool = try session.run(.discard(editing: editing))
             if saved { pendingDrafts[editing] = nil }
@@ -318,8 +339,8 @@ final class TodoStore {
     }
 
     @discardableResult
-    func perform(_ action: Action) -> Bool {
-        guard let session else { return false }
+    func perform(_ action: Action, retry: Bool = true, onSuccess: (() -> Void)? = nil) -> Bool {
+        guard !waitingForWriter, let session else { return false }
         if case .switchView = action, !flushDrafts() { return false }
         do {
             if let updated: Snapshot = try session.run(action, query: searchText, hit: snapshot.hit) {
@@ -343,8 +364,30 @@ final class TodoStore {
             case .read, .poll: break
             default: saveError = nil
             }
+            onSuccess?()
             return true
         } catch {
+            if retry, (error as? StoreError)?.busy == true {
+                switch action {
+                case .save, .toggle, .delete, .nest, .move, .moveSelected, .transfer, .undo:
+                    // Keep the session's original revisions until the retry.
+                    // Another writer editing the target still causes a conflict.
+                    waitingForWriter = true
+                    let path = folder.path
+                    let generation = draftGeneration
+                    Task {
+                        let ready = await Task.detached { todos_wait_for_writer(path) }.value
+                        waitingForWriter = false
+                        guard ready, self.session === session, generation == draftGeneration else {
+                            saveError = "Couldn’t save the original change. Please try again."
+                            return
+                        }
+                        perform(action, retry: false, onSuccess: onSuccess)
+                    }
+                    return false
+                default: break
+                }
+            }
             // A conflicting edit should offer Save as new immediately.
             if case .save = action, let latest: Snapshot = try? session.run(.read, query: searchText, hit: snapshot.hit) {
                 snapshot = latest

@@ -41,8 +41,11 @@ private final class CloudDelegate: NSObject, UIApplicationDelegate {
         }
         let path = TodoCommands.directory.path
         let delivery = BackgroundDelivery(completion)
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
         Task {
-            let result = await Task.detached { todos_sync_notification(path) }.value
+            let result = await Task.detached {
+                todos_sync_notification(path, deadline - ProcessInfo.processInfo.systemUptime)
+            }.value
             delivery.finish(result < 0 ? .failed : result > 0 ? .newData : .noData)
         }
         Task {

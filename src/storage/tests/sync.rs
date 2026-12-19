@@ -1,6 +1,7 @@
 use super::*;
 use simulator::{Device, Relay};
 
+mod compaction;
 mod encryption;
 mod recovery;
 mod simulator;

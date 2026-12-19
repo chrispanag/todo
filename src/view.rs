@@ -1219,7 +1219,7 @@ impl Render for Todos {
                     ),
             );
         }
-        if todolist::cloudkit::manual::environment().is_some() {
+        if todolist::cloudkit::manual::local_sync_available() {
             if self.syncing {
                 root = root.child(
                     div()
@@ -1230,7 +1230,9 @@ impl Render for Todos {
                         .child("Syncing both lists…"),
                 );
             } else {
-                root = root.on_action(cx.listener(Todos::sync_now));
+                root = root
+                    .on_action(cx.listener(Todos::sync_now))
+                    .on_action(cx.listener(Todos::sync_settings));
                 if let Some(issue) = &self.sync_issue {
                     root = root.child(
                         div()

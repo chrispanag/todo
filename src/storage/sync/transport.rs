@@ -1,12 +1,12 @@
-//! An append-only history of opaque, immutable batches. Cursors count batches
+//! An append-only logical history of encrypted batches. Cursors count batches
 //! from zero. The head is the next free slot, independent of provider tokens.
 use anyhow::Result;
 
 pub struct Page {
     /// Exclusive end of the history observed for this request.
     pub head: usize,
-    /// Contiguous batches starting at the requested cursor. May be empty
-    /// only at the head. The adapter chooses the page size.
+    /// Contiguous batches, or a single authenticated snapshot covering a
+    /// retired cursor. Empty only at the head. The adapter chooses page size.
     pub batches: Vec<Vec<u8>>,
 }
 
@@ -31,7 +31,7 @@ pub trait Transport: Sync {
     fn fetch(&self, cursor: usize) -> impl Future<Output = Result<Page>> + Send;
 
     /// Atomically append if the head equals cursor. Never overwrite a slot.
-    /// Both outcomes require that the occupied slot is readable on the next fetch.
+    /// The next fetch must prove the result via the slot or a covering snapshot.
     fn append(
         &mut self,
         cursor: usize,

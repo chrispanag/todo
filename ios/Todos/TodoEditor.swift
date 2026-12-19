@@ -171,6 +171,7 @@ struct TodoEditor: View {
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+        .disabled(store.waitingForWriter)
         .interactiveDismissDisabled()
     }
 
@@ -282,7 +283,6 @@ struct TodoEditor: View {
     }
 
     private func save(asNew: Bool = false) {
-        guard store.perform(.save(draft: draft, asNew: asNew)) else { return }
-        finish(saved: true)
+        store.perform(.save(draft: draft, asNew: asNew)) { finish(saved: true) }
     }
 }

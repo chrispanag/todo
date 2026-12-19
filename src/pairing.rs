@@ -12,7 +12,7 @@ use chacha20poly1305::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
-const PREFIX: &str = "todos-pair-v1.";
+const PREFIX: &str = "todos-pair-v2.";
 const ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const LIFETIME: u64 = 300;
 const INVALID: &str = "Check the QR code and the 12 characters on your Mac.";
@@ -39,6 +39,27 @@ impl SyncKey {
 
     pub(crate) fn load() -> Result<Self> {
         keychain::read(service())?.ok_or_else(|| anyhow!("Pair this device before syncing."))
+    }
+
+    // A verified repair applies only to this original pairing and history.
+    // The fingerprint keeps the account identifier out of Keychain metadata.
+    #[cfg(any(feature = "ios", test))]
+    fn recovery_service(&self, scope: &str) -> String {
+        format!(
+            "{}.repair.{}",
+            service(),
+            URL_SAFE_NO_PAD.encode(self.checkpoint_scope(scope))
+        )
+    }
+
+    #[cfg(any(feature = "ios", test))]
+    pub(crate) fn save_recovery(&self, scope: &str, candidate: &Self) -> Result<()> {
+        keychain::store(&self.recovery_service(scope), candidate)
+    }
+
+    #[cfg(any(feature = "ios", test))]
+    pub(crate) fn for_history(self, scope: &str) -> Result<Self> {
+        Ok(keychain::read(&self.recovery_service(scope))?.unwrap_or(self))
     }
 
     // Local identifier only. Never send this fingerprint to the transport.
@@ -74,8 +95,8 @@ fn wrapping_cipher(code: &[u8], salt: &[u8]) -> Result<XChaCha20Poly1305> {
     Ok(XChaCha20Poly1305::new((&*key).into()))
 }
 
-fn aad(created: u64) -> Vec<u8> {
-    [PREFIX.as_bytes(), &created.to_be_bytes()].concat()
+fn aad(created: u64, context: &[u8; 32]) -> Vec<u8> {
+    [PREFIX.as_bytes(), &created.to_be_bytes(), context].concat()
 }
 
 pub struct Invitation {
@@ -85,6 +106,7 @@ pub struct Invitation {
 }
 
 pub(crate) fn wrap(key: &SyncKey, created: u64) -> Result<Invitation> {
+    let context = crate::cloudkit::manual::pairing_context();
     let mut symbols = Zeroizing::new([0u8; 12]);
     random(&mut *symbols)?;
     for v in symbols.iter_mut() {
@@ -100,11 +122,11 @@ pub(crate) fn wrap(key: &SyncKey, created: u64) -> Result<Invitation> {
             &nonce,
             Payload {
                 msg: key.0.as_slice(),
-                aad: &aad(created),
+                aad: &aad(created, &context),
             },
         )
         .map_err(|_| anyhow!("Could not encrypt the pairing invitation."))?;
-    let data = [&created.to_be_bytes()[..], &salt, &nonce, &sealed].concat();
+    let data = [&created.to_be_bytes()[..], &salt, &nonce, &sealed, &context].concat();
     let mut code = Zeroizing::new(String::with_capacity(14));
     for (i, &v) in symbols.iter().enumerate() {
         if i == 4 || i == 8 {
@@ -120,12 +142,24 @@ pub(crate) fn wrap(key: &SyncKey, created: u64) -> Result<Invitation> {
 }
 
 pub(crate) fn unwrap_invitation(qr: &str, code: &str, time: u64) -> Result<SyncKey> {
-    // v1 = creation time (8), salt (16), nonce (24), wrapped key + tag (48).
-    ensure!(qr.len() == PREFIX.len() + 128 && code.len() <= 32, INVALID);
+    unwrap_for(qr, code, time, crate::cloudkit::manual::pairing_context())
+}
+
+fn unwrap_for(qr: &str, code: &str, time: u64, context: [u8; 32]) -> Result<SyncKey> {
+    // v2 = creation (8), salt (16), nonce (24), wrapped key + tag (48), context (32).
+    ensure!(
+        !qr.starts_with("todos-pair-v1."),
+        "Update Todos on your Mac and generate a new pairing code."
+    );
+    ensure!(qr.len() == PREFIX.len() + 171 && code.len() <= 32, INVALID);
     let data = URL_SAFE_NO_PAD
         .decode(qr.strip_prefix(PREFIX).ok_or_else(|| anyhow!(INVALID))?)
         .map_err(|_| anyhow!(INVALID))?;
-    ensure!(data.len() == 96, INVALID);
+    ensure!(data.len() == 128, INVALID);
+    ensure!(
+        data[96..] == context,
+        "This QR code uses a different iCloud container or environment. Use matching Todos builds on both devices."
+    );
     let created = u64::from_be_bytes(data[..8].try_into()?);
     ensure!(
         created <= time.saturating_add(30) && time < created.saturating_add(LIFETIME),
@@ -147,8 +181,8 @@ pub(crate) fn unwrap_invitation(qr: &str, code: &str, time: u64) -> Result<SyncK
             .decrypt(
                 &XNonce::try_from(&data[24..48])?,
                 Payload {
-                    msg: &data[48..],
-                    aad: &aad(created),
+                    msg: &data[48..96],
+                    aad: &aad(created, &context),
                 },
             )
             .map_err(|_| anyhow!(INVALID))?,
@@ -172,6 +206,11 @@ pub fn invite() -> Result<Invitation> {
     wrap(&key, now()?)
 }
 
+#[cfg(any(feature = "ios", test))]
+pub(crate) fn recovery_candidate(qr: &str, code: &str) -> Result<SyncKey> {
+    unwrap_invitation(qr, code, now()?)
+}
+
 pub fn accept(qr: &str, code: &str) -> Result<()> {
     let key = unwrap_invitation(qr, code, now()?)?;
     keychain::store(service(), &key)
@@ -185,15 +224,27 @@ mod tests {
     fn rejects_wrong_code_expiry_future_time_and_modified_invitation() -> Result<()> {
         let key = SyncKey::generate()?;
         let i = wrap(&key, 1000)?;
-        assert_eq!(i.qr.len(), 142);
+        assert_eq!(i.qr.len(), 185);
         let mut wrong = i.code.to_string();
         wrong.replace_range(0..1, if wrong.starts_with('A') { "B" } else { "A" });
         assert!(unwrap_invitation(&i.qr, &wrong, 1001).is_err());
         assert!(unwrap_invitation(&i.qr, &i.code, i.expires).is_err());
         assert!(unwrap_invitation(&i.qr, &i.code, 969).is_err());
         assert!(unwrap_invitation("todos-pair-v1.!", &i.code, 1001).is_err());
-        assert!(unwrap_invitation(&i.qr.replace("v1.", "v2."), &i.code, 1001).is_err());
+        assert!(unwrap_invitation(&i.qr.replace("v2.", "v1."), &i.code, 1001).is_err());
         let mut bytes = URL_SAFE_NO_PAD.decode(&i.qr[PREFIX.len()..])?;
+        let other = [42; 32];
+        assert!(
+            unwrap_for(&i.qr, &i.code, 1001, other)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("environment")
+        );
+        let mut spoofed = bytes.clone();
+        spoofed[96..].copy_from_slice(&other);
+        let qr = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(spoofed));
+        assert!(unwrap_for(&qr, &i.code, 1001, other).is_err());
         bytes[7] ^= 1;
         let tampered = format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
         assert!(unwrap_invitation(&tampered, &i.code, 1001).is_err());

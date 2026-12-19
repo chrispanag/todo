@@ -38,6 +38,7 @@ struct StoreTests {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         precondition(todos_sync_mode() == 0)
+        precondition(todos_sync_notification(folder.path, 0) == -1)
         guard let error = todos_sync_now(folder.path) else { fatalError("Unsigned sync succeeded") }
         precondition(String(cString: error).contains("not configured"))
         todos_free(error)
@@ -49,7 +50,7 @@ struct StoreTests {
         let after = QuickDates(now: midnight, zone: zone)
         precondition(before.today == "2026-12-31" && before.tomorrow == after.today)
         precondition(after.today == "2027-01-01" && after.tomorrow == "2027-01-02")
-        checkBusyDraft(in: folder.appending(path: "busy"))
+        try await checkBusyDraft(in: folder.appending(path: "busy"))
 
         let store = TodoStore(folder: folder)
         precondition(!store.syncAvailable)
@@ -429,7 +430,7 @@ struct StoreTests {
         precondition(second.perform(.read) && second.snapshot.items.count == 3)
     }
 
-    @MainActor private static func checkBusyDraft(in folder: URL) {
+    @MainActor private static func checkBusyDraft(in folder: URL) async throws {
         let store = TodoStore(folder: folder)
         var writer: OpaquePointer?
         precondition(sqlite3_open(folder.appending(path: "todos.sqlite3").path, &writer) == SQLITE_OK)
@@ -449,5 +450,31 @@ struct StoreTests {
         precondition(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
         precondition(store.perform(.save(draft: saved)))
         precondition(store.flushDrafts() && store.drafts().isEmpty)
+
+        let id = store.snapshot.items[0].id
+        precondition(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        var completed = 0
+        precondition(!store.perform(.toggle(id: id)) { completed += 1 })
+        precondition(store.waitingForWriter && completed == 0)
+        try await Task.sleep(for: .milliseconds(50))
+        precondition(sqlite3_exec(writer, "ROLLBACK", nil, nil, nil) == SQLITE_OK)
+        for _ in 0..<100 where store.waitingForWriter {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(completed == 1 && store.snapshot.items[0].done && store.saveError == nil)
+        precondition(TodoStore(folder: folder).snapshot.items[0].done)
+
+        // A queued delete must retain the old revision even if a sync poll
+        // arrives while the writer is editing that same row.
+        precondition(sqlite3_exec(writer, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK)
+        precondition(!store.perform(.delete(id: id)))
+        precondition(store.waitingForWriter && !store.perform(.poll))
+        let edit = "UPDATE todos SET title='Remote edit',revision=revision+1; COMMIT"
+        precondition(sqlite3_exec(writer, edit, nil, nil, nil) == SQLITE_OK)
+        for _ in 0..<100 where store.waitingForWriter {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        precondition(!store.waitingForWriter && store.saveError != nil)
+        precondition(TodoStore(folder: folder).snapshot.items[0].title == "Remote edit")
     }
 }

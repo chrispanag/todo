@@ -30,6 +30,76 @@ pub struct PendingChange {
 }
 
 impl Store {
+    // A device preference, independent of the encrypted history and queue.
+    // Older enrolled databases default to automatic sync until first paused.
+    pub(crate) fn sync_paused(&self) -> Result<bool> {
+        if !self.db.table_exists(None, "sync_preferences")? {
+            return Ok(false);
+        }
+        Ok(self.db.query_row(
+            "SELECT paused FROM sync_preferences WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn set_sync_paused(&self, paused: bool) -> Result<()> {
+        ensure!(super::sync::enrolled(&self.db)?, "Sync this device first.");
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_preferences (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            paused INTEGER NOT NULL CHECK(paused IN (0,1))
+        ) STRICT;",
+        )?;
+        tx.execute(
+            "INSERT INTO sync_preferences VALUES(1,?1)
+            ON CONFLICT(singleton) DO UPDATE SET paused=excluded.paused",
+            [paused],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn automatic_pending(&self) -> Result<Option<bool>> {
+        match self.sync_pending()? {
+            Some(pending) if !self.sync_paused()? => Ok(Some(pending)),
+            _ => Ok(None),
+        }
+    }
+
+    // Only queued revisions participate in debounce. Drafts and preferences
+    // also change SQLite's connection-wide counters but never go to iCloud.
+    pub(crate) fn sync_stamp(&self) -> Result<(i64, u64)> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let tx = self.db.unchecked_transaction()?;
+        let outline = tx.query_row(
+            "SELECT CASE WHEN outline_pending THEN outline_revision ELSE 0 END FROM change_tracking",
+            [], |row| row.get(0))?;
+        let mut revisions = DefaultHasher::new();
+        {
+            let mut stmt =
+                tx.prepare_cached("SELECT todo_id,revision FROM pending_changes ORDER BY todo_id")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                row.get_ref(0)?.as_blob()?.hash(&mut revisions);
+                row.get::<_, i64>(1)?.hash(&mut revisions);
+            }
+        }
+        tx.commit()?;
+        Ok((outline, revisions.finish()))
+    }
+
+    pub(crate) fn sync_counts(&self) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT count(*) FROM pending_changes) + outline_pending,
+                    (SELECT count(*) FROM todos WHERE deleted=0 AND title LIKE '% (conflict copy)')
+             FROM change_tracking WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     // None means there is no opted-in history. Check the durable queue
     // without materializing any titles, drafts or the baseline snapshot.
     pub(crate) fn sync_pending(&self) -> Result<Option<bool>> {

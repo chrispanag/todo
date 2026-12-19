@@ -26,6 +26,7 @@ actions!(
         AboutTodos,
         PairDevice,
         SyncNow,
+        SyncSettings,
         Quit,
         Close,
         NewTodo,
@@ -175,8 +176,9 @@ fn setup_shortcuts(cx: &mut App) {
         MenuItem::action("About Todos", AboutTodos),
         MenuItem::action("Pair iPhone or iPad…", PairDevice),
     ];
-    if todolist::cloudkit::manual::environment().is_some() {
+    if todolist::cloudkit::manual::local_sync_available() {
         app_menu.push(MenuItem::action("Sync Now…", SyncNow));
+        app_menu.push(MenuItem::action("Sync Settings…", SyncSettings));
     }
     app_menu.extend([MenuItem::separator(), MenuItem::action("Quit Todos", Quit)]);
     cx.set_menus([
@@ -328,6 +330,8 @@ impl Draft {
 
 struct Todos {
     store: Option<Store>,
+    waiting_for_writer: bool,
+    retrying_write: bool,
     syncing: bool,
     sync_on_activation: bool,
     sync_issue: Option<String>,
@@ -354,6 +358,8 @@ impl Todos {
         focus.focus(window, cx);
         let mut todos = Self {
             store: None,
+            waiting_for_writer: false,
+            retrying_write: false,
             syncing: false,
             sync_on_activation: true,
             sync_issue: None,
@@ -485,6 +491,9 @@ impl Todos {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.waiting_for_writer {
+            return;
+        }
         if self.draft_needs_retry() {
             self.protect_draft(cx);
         }
@@ -681,7 +690,9 @@ impl Todos {
         if let (Some(store), Some(draft)) = (&mut self.store, &self.draft)
             && let Err(error) = store.discard_draft(draft.original.is_some())
         {
-            self.write_failed(error, cx);
+            self.retry_write(error, cx, move |this, window, cx| {
+                this.close_editor(window, cx)
+            });
             return;
         }
         self.finish_editor(window, cx);
@@ -755,7 +766,9 @@ impl Todos {
             return;
         }
         if let Err(error) = store.save_draft(&mut self.list, &snapshot, as_new, now) {
-            self.write_failed(error, cx);
+            self.retry_write(error, cx, move |this, window, cx| {
+                this.save_draft(keep_adding, as_new, window, cx)
+            });
             return;
         }
         self.save_error = None;
@@ -775,6 +788,61 @@ impl Todos {
         } else {
             self.finish_editor(window, cx);
         }
+    }
+
+    fn retry_write(
+        &mut self,
+        error: anyhow::Error,
+        cx: &mut Context<Self>,
+        retry: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if !todolist::storage::is_busy(&error) || self.retrying_write || self.waiting_for_writer {
+            self.write_failed(error, cx);
+            return;
+        }
+        let view = self.store.as_ref().map(Store::view);
+        let keys: Vec<_> = self.list.items.iter().map(|r| r.key).collect();
+        let selection = self.list.selected;
+        let history = self.list.history.len();
+        let draft = self
+            .draft
+            .as_ref()
+            .map(|d| (d.title.entity_id(), d.snapshot(cx)));
+        self.waiting_for_writer = true;
+        cx.spawn(async move |this, cx| {
+            let ready = cx
+                .background_executor()
+                .spawn(async { Store::local()?.wait_for_writer() })
+                .await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.waiting_for_writer = false;
+                if let Err(error) = ready {
+                    this.write_failed(error, cx);
+                    return;
+                }
+                // Never reinterpret a delayed row index, undo or draft save.
+                if this.store.as_ref().map(Store::view) != view
+                    || this.list.selected != selection
+                    || this.list.history.len() != history
+                    || this.list.items.iter().map(|r| r.key).ne(keys)
+                    || this
+                        .draft
+                        .as_ref()
+                        .map(|d| (d.title.entity_id(), d.snapshot(cx)))
+                        != draft
+                {
+                    this.write_failed(
+                        anyhow::anyhow!("The list or draft changed. Please try again."),
+                        cx,
+                    );
+                    return;
+                }
+                this.retrying_write = true;
+                retry(this, window, cx);
+                this.retrying_write = false;
+            });
+        })
+        .detach();
     }
 
     fn write_failed(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
@@ -797,7 +865,7 @@ impl Todos {
                 self.save_error = None;
                 self.reveal(cx);
             }
-            Err(error) => self.write_failed(error, cx),
+            Err(error) => self.retry_write(error, cx, move |this, _, cx| this.undo(cx)),
         }
     }
 
@@ -808,7 +876,7 @@ impl Todos {
         }
         let selected = self.list.selected_id() == Some(key.id);
         if let Err(error) = store.transfer(&mut self.list, key, store.view().other()) {
-            self.write_failed(error, cx);
+            self.retry_write(error, cx, move |this, _, cx| this.transfer(key, cx));
             return;
         }
         self.motion.settle();
@@ -844,7 +912,9 @@ impl Todos {
                 self.save_error = None;
                 self.reveal(cx);
             }
-            Err(error) => self.write_failed(error, cx),
+            Err(error) => {
+                self.retry_write(error, cx, move |this, _, cx| this.move_todo(Some(path), cx))
+            }
         }
     }
 
@@ -857,7 +927,7 @@ impl Todos {
                 self.save_error = None;
                 self.reveal(cx);
             }
-            Err(error) => self.write_failed(error, cx),
+            Err(error) => self.retry_write(error, cx, move |this, _, cx| this.toggle(i, cx)),
         }
     }
 
@@ -871,7 +941,7 @@ impl Todos {
                 self.save_error = None;
                 self.reveal(cx);
             }
-            Err(error) => self.write_failed(error, cx),
+            Err(error) => self.retry_write(error, cx, move |this, _, cx| this.delete(cx)),
         }
     }
 

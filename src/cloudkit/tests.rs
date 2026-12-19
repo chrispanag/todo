@@ -6,6 +6,7 @@ unsafe extern "C" {
     fn todos_cloud_fake_new() -> *mut NSObject;
     fn todos_cloud_fake_session(cloud: &NSObject) -> *mut TDCloudSession;
     fn todos_cloud_fake_fault(cloud: &NSObject, fault: &NSString);
+    fn todos_cloud_fake_finish_cancelled(cloud: &NSObject) -> bool;
     fn todos_cloud_fake_upload_removed(cloud: &NSObject) -> bool;
     fn todos_cloud_fake_subscribed(cloud: &NSObject) -> bool;
 }
@@ -15,6 +16,10 @@ pub(crate) struct Fake(Retained<NSObject>);
 impl Fake {
     pub(crate) fn new() -> Self {
         Self(unsafe { Retained::from_raw(todos_cloud_fake_new()) }.unwrap())
+    }
+
+    pub(crate) fn finish_cancelled(&self) -> bool {
+        unsafe { todos_cloud_fake_finish_cancelled(&self.0) }
     }
 
     pub(crate) fn fault(&self, name: &str) {

@@ -132,6 +132,7 @@ struct TodosView: View {
     @State private var showingOptions = false
     @State private var showAbout = false
     @State private var pairing = false
+    @State private var syncStatus: TodoStore.SyncStatus?
     @State private var confirmSync = false
     @State private var syncResult: String?
     @State private var exportDocument: TodoExport?
@@ -162,7 +163,7 @@ struct TodosView: View {
         withAnimation(slide ? CompletionIcon.slide : animation) {
             notice = nil
             movedID = nil
-            if store.perform(.undo) {
+            store.perform(.undo) {
                 for id in reopened { outline.finishing[id] = nil }
             }
         }
@@ -201,6 +202,7 @@ struct TodosView: View {
                     }
             }
         }
+        .disabled(store.waitingForWriter)
         .frame(maxWidth: 720)
         .sheet(item: $editor, onDismiss: {
             focusDeadline = false
@@ -226,17 +228,33 @@ struct TodosView: View {
                 var draft = original
                 draft.deadline = input
                 draft.resolved = nil
-                guard store.perform(.save(draft: draft)) else { return false }
-                notify(input.isEmpty ? "Deadline removed" : "Deadline updated")
-                return true
+                return store.perform(.save(draft: draft)) {
+                    deadlineDraft = nil
+                    notify(input.isEmpty ? "Deadline removed" : "Deadline updated")
+                }
             }
+            .disabled(store.waitingForWriter)
+            .interactiveDismissDisabled(store.waitingForWriter)
             .alert("Couldn’t save changes", isPresented: Binding(
                 get: { store.saveError != nil }, set: { if !$0 { store.saveError = nil } }
             )) {
                 Button("OK", role: .cancel) {}
             } message: { Text(store.saveError ?? "") }
         }
-        .sheet(isPresented: $pairing) { PairMac() }
+        .sheet(isPresented: $pairing) { PairMac(canRecover: store.syncAvailable && store.syncIssue != nil) }
+        .alert("Sync Settings", isPresented: Binding(
+            get: { syncStatus != nil }, set: { if !$0 { syncStatus = nil } }
+        ), presenting: syncStatus) { status in
+            if let paused = status.paused {
+                Button(paused ? "Resume Automatic Sync" : "Pause Automatic Sync") {
+                    do {
+                        try store.pauseSync(!paused)
+                        if paused { Task { await store.syncIfDue(activated: true) } }
+                    } catch { syncResult = error.localizedDescription }
+                }
+            }
+            Button("Done", role: .cancel) {}
+        } message: { status in Text(status.detail) }
         .alert("Sync both lists with iCloud?", isPresented: $confirmSync) {
             Button("Cancel", role: .cancel) {}
             Button("Sync Now") {
@@ -247,8 +265,8 @@ struct TodosView: View {
             }
         } message: {
             Text(TodoCommands.syncMode == 1
-                ? "This merges your encrypted test lists in the development container and keeps them in sync automatically while Todos is open."
-                : "This merges Personal and Work, including deletions, with your encrypted iCloud history and keeps them in sync while Todos is open.")
+                ? "This merges your encrypted test lists in the development container. This enables automatic sync unless paused. If older history exists, import it only if you trust this iCloud account. Update all devices first."
+                : "This merges Personal and Work, including deletions, with your encrypted iCloud history. This enables automatic sync unless paused. If older history exists, import it only if you trust this iCloud account. Update all devices first.")
         }
         .alert("iCloud Sync", isPresented: Binding(
             get: { syncResult != nil }, set: { if !$0 { syncResult = nil } }
@@ -476,11 +494,11 @@ struct TodosView: View {
         guard view != store.snapshot.view, !editMode.isEditing, editor == nil,
               store.snapshot.items.contains(where: { $0.id == id }) else { return false }
         return withAnimation(animation) {
-            guard store.perform(.transfer(id: id, to: view)) else { return false }
-            dropTarget = nil
-            movedID = id
-            notify("Moved to \(view.rawValue)")
-            return true
+            store.perform(.transfer(id: id, to: view)) {
+                dropTarget = nil
+                movedID = id
+                notify("Moved to \(view.rawValue)")
+            }
         }
     }
 
@@ -664,6 +682,10 @@ struct TodosView: View {
                     confirmSync = true
                 }
                 .disabled(store.syncing)
+                option("Sync Settings…", systemImage: "gearshape") {
+                    do { syncStatus = try store.syncStatus() }
+                    catch { syncResult = error.localizedDescription }
+                }
                 if let issue = store.syncIssue {
                     Text("Sync delayed. \(issue)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -827,23 +849,24 @@ struct TodosView: View {
         guard let todo = store.snapshot.items.first(where: { $0.id == id }) else { return }
         let reopening = todo.parent != nil && todo.done && !searching && !reduceMotion
         withAnimation(reopening ? CompletionIcon.slide : animation) {
-            guard store.perform(.toggle(id: id)) else { return }
-            notify(todo.done ? "Reopened" : "Completed")
-            if todo.done { outline.finishing[id] = nil }
-            guard !searching, !reduceMotion, todo.parent != nil, !todo.done,
-                  let revision = store.snapshot.items.first(where: { $0.id == id })?.revision else { return }
-            outline.finishing[id] = revision
-            Task {
-                try? await Task.sleep(for: .seconds(CompletionIcon.duration))
-                guard outline.finishing[id] == revision else { return }
-                withAnimation(reduceMotion ? nil : CompletionIcon.slide) { outline.finishing[id] = nil }
+            _ = store.perform(.toggle(id: id)) {
+                notify(todo.done ? "Reopened" : "Completed")
+                if todo.done { outline.finishing[id] = nil }
+                guard !searching, !reduceMotion, todo.parent != nil, !todo.done,
+                      let revision = store.snapshot.items.first(where: { $0.id == id })?.revision else { return }
+                outline.finishing[id] = revision
+                Task {
+                    try? await Task.sleep(for: .seconds(CompletionIcon.duration))
+                    guard outline.finishing[id] == revision else { return }
+                    withAnimation(reduceMotion ? nil : CompletionIcon.slide) { outline.finishing[id] = nil }
+                }
             }
         }
     }
 
     private func delete(_ id: UUID) {
         withAnimation(animation) {
-            if store.perform(.delete(id: id)) { notify("Todo deleted") }
+            _ = store.perform(.delete(id: id)) { notify("Todo deleted") }
         }
     }
 
@@ -915,9 +938,11 @@ struct TodosView: View {
                     withAnimation(animation) {
                         if zone != .nest {
                             if store.drop(id, relativeTo: todo, below: zone == .below) { notify("Order updated") }
-                        } else if source.parent != todo.id, store.perform(.nest(id: id, parent: todo.id)) {
-                            if phone { outline.reveal(id, in: store.snapshot.items) }
-                            notify("Added subtask")
+                        } else if source.parent != todo.id {
+                            store.perform(.nest(id: id, parent: todo.id)) {
+                                if phone { outline.reveal(id, in: store.snapshot.items) }
+                                notify("Added subtask")
+                            }
                         }
                     }
                 }
@@ -1233,7 +1258,10 @@ struct TodosView: View {
 
     private func add(another: Bool) {
         guard hasTitle else { cancelAdding(); return }
-        guard store.perform(.save(draft: quickDraft)) else { return }
+        store.perform(.save(draft: quickDraft)) { finishSave(another: another) }
+    }
+
+    private func finishSave(another: Bool) {
         outline.dueOnly = false
         quickDeadline = nil
         if another {

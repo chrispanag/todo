@@ -7,8 +7,8 @@
 #endif
 
 static NSString *const SubscriptionID = @"TodosSyncV1.changes";
-// The private zone contains a single mutable head and immutable ciphertext
-// records. No query indexes or CloudKit change tokens are needed.
+// The private zone contains a head, ciphertext batches and, after
+// compaction, an encrypted snapshot at slot zero. No query indexes or CloudKit change tokens are needed.
 static NSString *const ZoneName = @"TodosSyncV1";
 static NSString *const HeadType = @"TodosHead";
 static NSString *const BatchType = @"TodosBatch";
@@ -76,12 +76,18 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 @property(nonatomic, strong) CKRecordZoneID *zone;
 @property(nonatomic, copy) NSString *account;
 @property(atomic) BOOL invalidated;
+@property(atomic) BOOL cancelled;
+// Keep the server change tag observed with the final slot. A replacement
+// between Rust's prefix check and the atomic save must invalidate the save.
+@property(atomic, strong) CKRecord *observedHead;
+@property(nonatomic, strong) NSHashTable<CKDatabaseOperation *> *operations;
 @property(atomic) NSTimeInterval checkSubscriptionAfter;
 @end
 
 @implementation TDCloudSession
 - (instancetype)initWithContainer:(CKContainer *)container {
     if ((self = [super init])) {
+        _operations = NSHashTable.weakObjectsHashTable;
         _container = container;
         _database = container.privateCloudDatabase;
         _zone = [[CKRecordZoneID alloc] initWithZoneName:ZoneName ownerName:CKCurrentUserDefaultName];
@@ -89,6 +95,24 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
             name:CKAccountChangedNotification object:nil];
     }
     return self;
+}
+
+- (void)cancel {
+    NSArray *pending;
+    @synchronized (self) {
+        self.cancelled = YES;
+        pending = self.operations.allObjects;
+    }
+    for (CKDatabaseOperation *op in pending) [op cancel];
+}
+
+- (BOOL)submit:(CKDatabaseOperation *)op {
+    @synchronized (self) {
+        if (self.cancelled || self.invalidated) return NO;
+        [self.operations addObject:op];
+    }
+    [self.database addOperation:op];
+    return YES;
 }
 
 - (void)accountChanged:(NSNotification *)note {
@@ -99,10 +123,10 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 // create the same subscription between the fetch and save. Check again later.
 - (void)subscribe {
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (self.invalidated || now < self.checkSubscriptionAfter || todos_cloud_retry_after() > 0) return;
+    if (self.cancelled || self.invalidated || now < self.checkSubscriptionAfter || todos_cloud_retry_after() > 0) return;
     self.checkSubscriptionAfter = now + 300;
     [self.database fetchSubscriptionWithID:SubscriptionID completionHandler:^(CKSubscription *found, NSError *error) {
-        if (self.invalidated) return;
+        if (self.cancelled || self.invalidated) return;
         if (error && !IsError(error, CKErrorUnknownItem)) {
             os_log_error(OS_LOG_DEFAULT, "Todos subscription lookup failed (%ld)", (long)error.code);
             Failure(@"Subscription lookup", error);
@@ -145,10 +169,10 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 // Compare the actual user before and after each request. The notification
 // also invalidates a session if the user switches away and back.
 - (void)verify:(Checked)done {
-    if (self.invalidated) return done(@"iCloud account changed");
+    if (self.cancelled || self.invalidated) return done(@"iCloud account changed");
     [self.container fetchUserRecordIDWithCompletionHandler:^(CKRecordID *user, NSError *error) {
         if (error) return done(Failure(@"Could not check iCloud account", error));
-        if (self.invalidated || ![self.account isEqualToString:user.recordName]) {
+        if (self.cancelled || self.invalidated || ![self.account isEqualToString:user.recordName]) {
             self.invalidated = YES;
             return done(@"iCloud account changed");
         }
@@ -166,7 +190,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
     };
     [self.database fetchRecordZoneWithID:self.zone completionHandler:^(CKRecordZone *zone, NSError *failure) {
         if (!IsError(failure, CKErrorZoneNotFound)) return ready(zone, failure);
-        if (self.invalidated) return reply(nil, @"iCloud account changed");
+        if (self.cancelled || self.invalidated) return reply(nil, @"iCloud account changed");
         CKRecordZone *newZone = [[CKRecordZone alloc] initWithZoneID:self.zone];
         [self.database saveRecordZone:newZone completionHandler:ready];
     }];
@@ -176,6 +200,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
     [self.container fetchUserRecordIDWithCompletionHandler:^(CKRecordID *user, NSError *error) {
         if (error || !user.recordName.length)
             return reply(nil, Failure(@"Could not identify iCloud account", error));
+        if (self.cancelled) return reply(nil, @"Sync cancelled");
         self.account = user.recordName;
         if (!self.invalidated) return [self openZone:reply];
 
@@ -196,10 +221,11 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
     [self verify:^(NSString *problem) {
         if (problem) return done(nil, 0, problem);
         [self.database fetchRecordWithID:key completionHandler:^(CKRecord *record, NSError *error) {
-            if (self.invalidated) return done(nil, 0, @"iCloud account changed");
+            if (self.cancelled || self.invalidated) return done(nil, 0, @"iCloud account changed");
             if (cursor == 0 && IsError(error, CKErrorUnknownItem)) {
                 // Refuse to treat a lost head over existing batches as a new log.
                 [self.database fetchRecordWithID:[self slot:0] completionHandler:^(CKRecord *first, NSError *missing) {
+                    if (self.cancelled) return done(nil, 0, @"Sync cancelled");
                     if (first || !IsError(missing, CKErrorUnknownItem))
                         return done(nil, 0, Failure(@"Could not verify an empty sync zone", missing));
                     done([[CKRecord alloc] initWithRecordType:HeadType recordID:key], 0, nil);
@@ -218,19 +244,41 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
     }];
 }
 
-- (void)fetch:(int64_t)cursor reply:(TDPageReply)reply {
-    [self readHead:cursor completion:^(CKRecord * __unused record, int64_t head, NSString *failure) {
-        if (failure) return reply(0, nil, failure);
+- (void)fetch:(int64_t)cursor reply:(TDPageReply)completion {
+    [self readHead:cursor completion:^(CKRecord *record, int64_t head, NSString *failure) {
+        if (failure) return completion(0, nil, failure);
+        TDPageReply reply = ^(int64_t next, NSArray<NSData *> *page, NSString *problem) {
+            self.observedHead = !problem && cursor == next - 1 ? record : nil;
+            completion(next, page, problem);
+        };
         if (head == cursor) {
             [self verify:^(NSString *problem) { reply(head, @[], problem); }];
             return;
         }
         NSMutableArray<CKRecordID *> *ids = [NSMutableArray array];
-        for (int64_t i = 0; i < MIN(PageSize, head - cursor); i++)
+        // A long history may already have retired slots 1...15. Probe
+        // slot zero alone so bootstrap never requests deleted records.
+        int64_t count = cursor == 0 && head >= 64 ? 1 : MIN(PageSize, head - cursor);
+        for (int64_t i = 0; i < count; i++)
             [ids addObject:[self slot:cursor + i]];
         CKFetchRecordsOperation *op = [[CKFetchRecordsOperation alloc] initWithRecordIDs:ids];
         op.qualityOfService = NSQualityOfServiceUserInitiated;
         op.fetchRecordsCompletionBlock = ^(NSDictionary<CKRecordID *, CKRecord *> *records, NSError *error) {
+            // Retired slots are absent. Only a scoped snapshot covering the
+            // requested cursor can replace them. Rust checks its tag and range.
+            if (IsError(error, CKErrorPartialFailure) || IsError(error, CKErrorUnknownItem) ||
+                (!error && records.count != ids.count)) {
+                if (self.cancelled || self.invalidated) return reply(0, nil, @"Sync interrupted");
+                CKRecordID *key = [self slot:0];
+                [self.database fetchRecordWithID:key completionHandler:^(CKRecord *root, NSError *failure) {
+                    NSData *bytes = BatchData(root);
+                    if (failure || ![root.recordID isEqual:key] || ![root.recordType isEqual:BatchType] ||
+                        bytes.length < 8 || memcmp(bytes.bytes, "TDsnap01", 8) != 0)
+                        return reply(0, nil, Failure(@"Missing CloudKit history", failure ?: error));
+                    [self verify:^(NSString *problem) { reply(head, @[bytes], problem); }];
+                }];
+                return;
+            }
             if (error) return reply(0, nil, Failure(@"Could not fetch encrypted batches", error));
             NSMutableArray<NSData *> *page = [NSMutableArray array];
             for (CKRecordID *key in ids) {
@@ -243,47 +291,83 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
             }
             [self verify:^(NSString *problem) { reply(head, page, problem); }];
         };
-        [self.database addOperation:op];
+        if (![self submit:op]) reply(0, nil, @"Sync interrupted");
     }];
 }
 
 - (void)append:(int64_t)cursor bytes:(NSData *)bytes reply:(TDWriteReply)reply {
-    [self readHead:cursor completion:^(CKRecord *record, int64_t head, NSString *failure) {
+    HeadReply write = ^(CKRecord *record, int64_t head, NSString *failure) {
         if (failure) return reply(0, failure);
         if (head > cursor) return reply(0, nil); // Resolve by reading the occupied slot.
         // Mutate the fetched head so its server change tag preconditions the save.
         record[@"nextCursor"] = @(cursor + 1);
         CKRecord *batch = [[CKRecord alloc] initWithRecordType:BatchType recordID:[self slot:cursor]];
-        NSURL *staged = nil;
-        if (bytes.length > InlineLimit) {
-            staged = [NSFileManager.defaultManager.temporaryDirectory
-                URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
-            NSError *error = nil;
-            if (![bytes writeToURL:staged options:NSDataWritingAtomic error:&error])
-                return reply(0, Failure(@"Could not stage encrypted CloudKit asset", error));
-            batch[@"ciphertextAsset"] = [[CKAsset alloc] initWithFileURL:staged];
-        } else {
-            batch[@"ciphertext"] = bytes;
-        }
-        CKModifyRecordsOperation *op = [[CKModifyRecordsOperation alloc]
-            initWithRecordsToSave:@[record, batch] recordIDsToDelete:nil];
-        op.atomic = YES;
-        op.qualityOfService = NSQualityOfServiceUserInitiated;
-        op.savePolicy = CKRecordSaveIfServerRecordUnchanged;
-        op.modifyRecordsCompletionBlock = ^(NSArray<CKRecord *> *saved, NSArray * __unused deleted, NSError *error) {
-            RemoveStagingFile(staged);
-            if (error && !IsConflict(error))
-                return reply(0, Failure(@"Could not append encrypted batch", error));
-            if (!error && saved.count != 2) return reply(0, @"Incomplete CloudKit write");
-            [self verify:^(NSString *problem) { reply(error == nil, problem); }];
-        };
-        [self verify:^(NSString *problem) {
-            if (problem) {
-                RemoveStagingFile(staged);
-                return reply(0, problem);
-            }
-            [self.database addOperation:op];
+        [self save:bytes batch:batch head:record deleting:nil reply:reply];
+    };
+    CKRecord *observed = self.observedHead;
+    self.observedHead = nil;
+    if (observed && [observed[@"nextCursor"] longLongValue] == cursor)
+        return write(observed, cursor, nil);
+    [self readHead:cursor completion:write];
+}
+
+// Compare the authenticated original bytes before relying on the fetched
+// record's server change tag. Both records and all deletes commit together.
+- (void)compact:(NSData *)original snapshot:(NSData *)snapshot first:(int64_t)first
+           end:(int64_t)end head:(int64_t)expected reply:(TDWriteReply)reply {
+    if (first < 1 || first >= end || end > expected || end - first > 128)
+        return reply(0, @"Invalid compaction range");
+    [self readHead:expected completion:^(CKRecord *record, int64_t head, NSString *failure) {
+        if (failure || head != expected) return reply(0, failure);
+        CKRecordID *key = [self slot:0];
+        [self.database fetchRecordWithID:key completionHandler:^(CKRecord *batch, NSError *error) {
+            if (error) return reply(0, Failure(@"Could not check sync snapshot", error));
+            if (![batch.recordID isEqual:key] || ![batch.recordType isEqual:BatchType] ||
+                ![BatchData(batch) isEqualToData:original]) return reply(0, nil);
+            NSMutableArray *deletions = [NSMutableArray array];
+            for (int64_t i = first; i < end; i++) [deletions addObject:[self slot:i]];
+            record[@"nextCursor"] = @(expected);
+            batch[@"ciphertext"] = nil;
+            batch[@"ciphertextAsset"] = nil;
+            [self save:snapshot batch:batch head:record deleting:deletions reply:reply];
         }];
+    }];
+}
+
+- (void)save:(NSData *)bytes batch:(CKRecord *)batch head:(CKRecord *)record
+    deleting:(NSArray<CKRecordID *> *)deletions reply:(TDWriteReply)reply {
+    NSURL *staged = nil;
+    if (bytes.length > InlineLimit) {
+        staged = [NSFileManager.defaultManager.temporaryDirectory
+            URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSError *error = nil;
+        if (![bytes writeToURL:staged options:NSDataWritingAtomic error:&error])
+            return reply(0, Failure(@"Could not stage encrypted CloudKit asset", error));
+        batch[@"ciphertextAsset"] = [[CKAsset alloc] initWithFileURL:staged];
+    } else {
+        batch[@"ciphertext"] = bytes;
+    }
+    CKModifyRecordsOperation *op = [[CKModifyRecordsOperation alloc]
+        initWithRecordsToSave:@[record, batch] recordIDsToDelete:deletions];
+    op.atomic = YES;
+    op.qualityOfService = NSQualityOfServiceUserInitiated;
+    op.savePolicy = CKRecordSaveIfServerRecordUnchanged;
+    op.modifyRecordsCompletionBlock = ^(NSArray<CKRecord *> *saved, NSArray *deleted, NSError *error) {
+        RemoveStagingFile(staged);
+        if (error && !IsConflict(error))
+            return reply(0, Failure(@"Could not save encrypted history", error));
+        if (!error && (saved.count != 2 || deleted.count != deletions.count)) return reply(0, @"Incomplete CloudKit write");
+        [self verify:^(NSString *problem) { reply(error == nil, problem); }];
+    };
+    [self verify:^(NSString *problem) {
+        if (problem) {
+            RemoveStagingFile(staged);
+            return reply(0, problem);
+        }
+        if (![self submit:op]) {
+            RemoveStagingFile(staged);
+            reply(0, @"Sync interrupted");
+        }
     }];
 }
 @end
@@ -298,6 +382,10 @@ TDCloudSession *todos_cloud_create(NSString *identifier) {
             return nil;
         }
     }
+}
+
+void todos_cloud_cancel(TDCloudSession *session) {
+    @autoreleasepool { [session cancel]; }
 }
 
 void todos_cloud_open(TDCloudSession *session, TDOpenReply reply) {
@@ -364,6 +452,11 @@ void todos_cloud_register_mac(void) {
 
 void todos_cloud_fetch(TDCloudSession *session, int64_t cursor, TDPageReply reply) {
     @autoreleasepool { [session fetch:cursor reply:reply]; }
+}
+
+void todos_cloud_compact(TDCloudSession *session, NSData *original, NSData *snapshot,
+                         int64_t first, int64_t end, int64_t head, TDWriteReply reply) {
+    @autoreleasepool { [session compact:original snapshot:snapshot first:first end:end head:head reply:reply]; }
 }
 
 void todos_cloud_append(TDCloudSession *session, int64_t cursor, NSData *bytes, TDWriteReply reply) {

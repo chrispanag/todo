@@ -30,10 +30,20 @@ type WriteReply = DynBlock<dyn Fn(i32, *mut NSString)>;
 
 unsafe extern "C" {
     fn todos_cloud_create(identifier: &NSString) -> *mut TDCloudSession;
+    fn todos_cloud_cancel(session: &TDCloudSession);
     fn todos_cloud_open(session: &TDCloudSession, reply: &OpenReply);
     fn todos_cloud_subscribe(session: &TDCloudSession);
     fn todos_cloud_take_push() -> bool;
     fn todos_cloud_fetch(session: &TDCloudSession, cursor: i64, reply: &PageReply);
+    fn todos_cloud_compact(
+        session: &TDCloudSession,
+        original: &NSData,
+        snapshot: &NSData,
+        first: i64,
+        end: i64,
+        head: i64,
+        reply: &WriteReply,
+    );
     fn todos_cloud_append(
         session: &TDCloudSession,
         cursor: i64,
@@ -53,6 +63,7 @@ pub enum Environment {
 pub struct CloudKitTransport {
     session: Retained<TDCloudSession>,
     scope: String,
+    pub(crate) next_compaction: usize,
 }
 
 // CloudKit can finish on any queue, including after the Rust future has
@@ -80,6 +91,23 @@ unsafe fn check(error: *mut NSString) -> Result<()> {
         bail!("{message}");
     }
     Ok(())
+}
+
+// An abandoned request poisons this session. A later pass reconnects and
+// reconciles any staged upload, including a save that raced cancellation.
+async fn response<T>(session: &TDCloudSession, receive: oneshot::Receiver<Result<T>>) -> Result<T> {
+    struct Pending<'a>(Option<&'a TDCloudSession>);
+    impl Drop for Pending<'_> {
+        fn drop(&mut self) {
+            if let Some(session) = self.0 {
+                unsafe { todos_cloud_cancel(session) };
+            }
+        }
+    }
+    let mut pending = Pending(Some(session));
+    let result = receive.await?;
+    pending.0 = None;
+    result
 }
 
 impl CloudKitTransport {
@@ -120,14 +148,49 @@ impl CloudKitTransport {
             });
             unsafe { todos_cloud_open(&session, &reply) };
         }
-        let account = receive.await??;
+        let account = response(&session, receive).await?;
         let environment = match environment {
             Environment::Development => "development",
             Environment::Production => "production",
         };
         let scope =
             serde_json::to_string(&("CloudKit", identifier, environment, "TodosSyncV1", account))?;
-        Ok(Self { session, scope })
+        Ok(Self {
+            session,
+            scope,
+            next_compaction: crate::sync::compaction::INTERVAL,
+        })
+    }
+
+    pub(crate) async fn replace_prefix(
+        &mut self,
+        original: &[u8],
+        snapshot: &[u8],
+        first: usize,
+        end: usize,
+        head: usize,
+    ) -> Result<()> {
+        let (send, receive) = channel();
+        {
+            let reply = RcBlock::new(move |saved: i32, error| {
+                send(unsafe { check(error) }.and_then(|_| {
+                    ensure!(saved != 0, "CloudKit history changed during compaction");
+                    Ok(())
+                }));
+            });
+            unsafe {
+                todos_cloud_compact(
+                    &self.session,
+                    &NSData::with_bytes(original),
+                    &NSData::with_bytes(snapshot),
+                    first.try_into()?,
+                    end.try_into()?,
+                    head.try_into()?,
+                    &reply,
+                );
+            }
+        }
+        response(&self.session, receive).await
     }
 }
 
@@ -151,7 +214,7 @@ impl Transport for CloudKitTransport {
             });
             unsafe { todos_cloud_fetch(&self.session, i64::try_from(cursor)?, &reply) };
         }
-        receive.await?
+        response(&self.session, receive).await
     }
 
     async fn append(&mut self, cursor: usize, ciphertext: &[u8]) -> Result<AppendOutcome> {
@@ -171,7 +234,7 @@ impl Transport for CloudKitTransport {
                 )
             };
         }
-        if receive.await?? {
+        if response(&self.session, receive).await? {
             return Ok(AppendOutcome::Accepted);
         }
         // An occupied slot or a concurrent change-tag failure can also be
@@ -181,6 +244,12 @@ impl Transport for CloudKitTransport {
             .batches
             .first()
             .context("CloudKit conflict without an occupied slot")?;
+        // An intervening prefix replacement needs authenticated receipt
+        // reconciliation in the engine on the next pull.
+        ensure!(
+            !crate::sync::compaction::is_snapshot(actual),
+            "History compacted during upload. Retry sync."
+        );
         Ok(if actual == ciphertext {
             AppendOutcome::Accepted
         } else {

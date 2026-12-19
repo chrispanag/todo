@@ -75,6 +75,10 @@ enum Action {
         title: String,
     },
     Settings {},
+    SyncStatus {},
+    PauseSync {
+        paused: bool,
+    },
     Protect {
         draft: Box<TodoDraft>,
     },
@@ -334,6 +338,15 @@ impl Session {
             Action::Subtask { title } => {
                 return Ok(serde_json::to_string(&Subtask::pending(&title))?);
             }
+            Action::SyncStatus {} => {
+                return Ok(serde_json::to_string(&crate::cloudkit::automatic::status(
+                    &self.store,
+                )?)?);
+            }
+            Action::PauseSync { paused } => {
+                self.store.set_sync_paused(paused)?;
+                return Ok("true".into());
+            }
             Action::Settings {} => {
                 return Ok(serde_json::to_string(&Settings {
                     poll_seconds: crate::POLL_SECONDS,
@@ -350,11 +363,7 @@ impl Session {
             Action::Protect { draft } => {
                 if let Err(error) = self.store.protect_draft(&self.list, &draft) {
                     // Only transient writer contention may be retried by the editor.
-                    if error
-                        .downcast_ref::<rusqlite::Error>()
-                        .and_then(|e| e.sqlite_error_code())
-                        == Some(rusqlite::ErrorCode::DatabaseBusy)
-                    {
+                    if crate::storage::is_busy(&error) {
                         return Ok("false".into());
                     }
                     return Err(error);
@@ -499,7 +508,12 @@ extern "C" fn todos_sync_mode() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn todos_sync_notification(folder: *const c_char) -> i32 {
+unsafe extern "C" fn todos_sync_notification(folder: *const c_char, seconds: f64) -> i32 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return -1;
+    }
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds.min(20.0));
     let Ok(folder) = unsafe { CStr::from_ptr(folder) }.to_str() else {
         return -1;
     };
@@ -509,7 +523,7 @@ unsafe extern "C" fn todos_sync_notification(folder: *const c_char) -> i32 {
     if !crate::cloudkit::automatic::due(&store, false) {
         return 0;
     }
-    match pollster::block_on(crate::cloudkit::manual::automatic(|| Ok(store))) {
+    match crate::cloudkit::manual::until(deadline, crate::cloudkit::manual::notification(store)) {
         Ok(changed) => i32::from(changed),
         Err(_) => -1,
     }
@@ -570,6 +584,30 @@ unsafe extern "C" fn todos_pair(qr: *const c_char, code: *const c_char) -> *mut 
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn todos_recover_pairing(
+    folder: *const c_char,
+    qr: *const c_char,
+    code: *const c_char,
+) -> *mut c_char {
+    let recover = || -> Result<()> {
+        let (path, qr, code) = unsafe {
+            (
+                CStr::from_ptr(folder),
+                CStr::from_ptr(qr),
+                CStr::from_ptr(code),
+            )
+        };
+        let candidate = crate::pairing::recovery_candidate(qr.to_str()?, code.to_str()?)?;
+        let store = Store::open(Path::new(path.to_str()?))?;
+        pollster::block_on(crate::cloudkit::manual::recover(store, candidate))
+    };
+    match recover() {
+        Ok(()) => ptr::null_mut(),
+        Err(error) => string(error.to_string()),
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn todos_open(
     folder: *const c_char,
     window: bool,
@@ -590,9 +628,20 @@ unsafe extern "C" fn todos_open(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn todos_wait_for_writer(folder: *const c_char) -> bool {
+    let Ok(path) = unsafe { CStr::from_ptr(folder) }.to_str() else {
+        return false;
+    };
+    Store::open(Path::new(path))
+        .and_then(Store::wait_for_writer)
+        .is_ok()
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn todos_run(
     session: *mut Session,
     request: *const c_char,
+    busy: *mut bool,
     out: *mut *mut c_char,
 ) -> *mut c_char {
     let bytes = unsafe { CStr::from_ptr(request) }.to_bytes();
@@ -605,7 +654,10 @@ unsafe extern "C" fn todos_run(
             unsafe { *out = string(json) };
             ptr::null_mut()
         }
-        Err(error) => string(format!("{error:#}")),
+        Err(error) => {
+            unsafe { *busy = crate::storage::is_busy(&error) };
+            string(format!("{error:#}"))
+        }
     }
 }
 

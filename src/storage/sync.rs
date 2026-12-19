@@ -1,8 +1,10 @@
 //! Opt-in sync for a paired device. The engine owns a dedicated connection.
 //! Only the transport needs to know how the remote history is stored.
 mod checkpoint;
+pub(crate) mod compaction;
 mod crypto;
 mod install;
+mod migration;
 mod resolution;
 mod transport;
 
@@ -13,7 +15,7 @@ use anyhow::{Result, ensure};
 use checkpoint::Checkpoint;
 use crypto::BatchKey;
 use install::install;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{HashMap, HashSet};
 pub use transport::{AppendOutcome, Page, Transport};
 use uuid::Uuid;
@@ -37,6 +39,8 @@ pub(super) struct Upload {
 pub struct SyncEngine {
     pub(super) store: Store,
     key: BatchKey,
+    fingerprint: [u8; 32],
+    provisional: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -49,26 +53,112 @@ pub struct SyncReport {
     pub conflicts: usize,
 }
 
+impl BatchKey {
+    // Comparing cursors alone cannot distinguish a recreated zone at the
+    // same length. Check the chain tip immediately before every write,
+    // including migration markers. CloudKit saves with this read's change tag.
+    async fn append_at(
+        &self,
+        transport: &mut impl Transport,
+        at: crypto::Position,
+        bytes: &[u8],
+    ) -> Result<AppendOutcome> {
+        if at.cursor > 0 {
+            let page = fetch(transport, &self.scope, at.cursor - 1).await?;
+            ensure!(page.head >= at.cursor, "relay lost history");
+            let previous = &page.batches[0];
+            let matches =
+                match compaction::Snapshot::read(self, previous, at.cursor - 1, page.head)? {
+                    Some(snapshot) => snapshot.contains(at),
+                    None => at.matches_tip(previous),
+                };
+            ensure!(
+                matches,
+                "iCloud history differs from this device’s checkpoint. Upload stopped."
+            );
+            if page.head > at.cursor {
+                // A competing append or a retry after a lost response.
+                let occupied = fetch(transport, &self.scope, at.cursor).await?;
+                ensure!(occupied.head >= page.head, "relay lost history");
+                let actual = &occupied.batches[0];
+                let accepted =
+                    match compaction::Snapshot::read(self, actual, at.cursor, occupied.head)? {
+                        Some(snapshot) => {
+                            snapshot.contains(at) && snapshot.accepted(at.cursor, bytes)
+                        }
+                        None => actual == bytes,
+                    };
+                return Ok(if accepted {
+                    AppendOutcome::Accepted
+                } else {
+                    AppendOutcome::Conflict
+                });
+            }
+        }
+        ensure!(transport.scope() == self.scope, "sync scope changed");
+        let outcome = transport.append(at.cursor, bytes).await?;
+        ensure!(transport.scope() == self.scope, "sync scope changed");
+        Ok(outcome)
+    }
+}
+
 impl SyncEngine {
     /// Enroll or resume after explicit opt-in. Pass a dedicated Store and
     /// the stable scope from the authenticated transport. Requires an existing
     /// pairing key in Keychain. Only this worker should acknowledge changes.
     pub fn open(store: Store, scope: &str) -> Result<Self> {
-        Self::with_key(store, scope, &SyncKey::load()?)
+        let key = SyncKey::load()?;
+        #[cfg(any(feature = "ios", test))]
+        let key = key.for_history(scope)?;
+        Self::with_key(store, scope, &key)
     }
 
-    pub(crate) fn with_key(mut store: Store, scope: &str, key: &SyncKey) -> Result<Self> {
+    pub(crate) fn with_key(store: Store, scope: &str, key: &SyncKey) -> Result<Self> {
         ensure!(!scope.trim().is_empty(), "missing sync scope");
-        Checkpoint::init(&mut store.db, &key.checkpoint_scope(scope))?;
+        let fingerprint = key.checkpoint_scope(scope);
+        let provisional = !enrolled(&store.db)?;
+        if !provisional {
+            Checkpoint::check_scope(&store.db, &fingerprint)?;
+            Checkpoint::read(&store.db)?;
+        }
         Ok(Self {
             store,
             key: BatchKey::from_key(key, scope),
+            fingerprint,
+            provisional,
         })
     }
 
     /// The next position to fetch, persisted together with the local baseline.
     pub fn cursor(&self) -> Result<usize> {
+        if self.provisional {
+            return Ok(0);
+        }
         Checkpoint::cursor(&self.store.db)
+    }
+
+    fn enroll_empty(&mut self) -> Result<()> {
+        if self.provisional {
+            let tx = self
+                .store
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Checkpoint::init(&tx, &self.fingerprint)?;
+            tx.commit()?;
+            self.provisional = false;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enroll_fixture(&mut self) -> Result<()> {
+        self.enroll_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn legacy_fixture(&self, changes: &[Change]) -> Result<Vec<u8>> {
+        self.key
+            .legacy_fixture(Checkpoint::read(&self.store.db)?.position, changes)
     }
 
     #[cfg(test)]
@@ -80,10 +170,26 @@ impl SyncEngine {
     /// pull and rebase. Bound work under continuous contention or local edits.
     /// On error or cancellation, a later pass resumes from durable state.
     pub async fn sync(&mut self, transport: &mut impl Transport) -> Result<SyncReport> {
+        self.exchange(transport, false).await
+    }
+
+    // Leave concurrent edits unstaged so they can coalesce with later saves.
+    pub(crate) async fn sync_batched(
+        &mut self,
+        transport: &mut impl Transport,
+    ) -> Result<SyncReport> {
+        self.exchange(transport, true).await
+    }
+
+    async fn exchange(
+        &mut self,
+        transport: &mut impl Transport,
+        batch: bool,
+    ) -> Result<SyncReport> {
         const MAX_APPENDS: usize = 8;
         let mut report = SyncReport::default();
         self.pull(transport, None).await?;
-        while let Some(upload) = self.prepare()? {
+        while let Some(upload) = retry_busy(|| self.prepare())? {
             ensure!(
                 report.accepted + report.conflicts < MAX_APPENDS,
                 "sync is still busy, retry later"
@@ -92,7 +198,12 @@ impl SyncEngine {
             // A response alone never clears receipts. Observe the actual slot.
             self.pull(transport, Some((&upload, outcome))).await?;
             match outcome {
-                AppendOutcome::Accepted => report.accepted += 1,
+                AppendOutcome::Accepted => {
+                    report.accepted += 1;
+                    if batch {
+                        break;
+                    }
+                }
                 AppendOutcome::Conflict => report.conflicts += 1,
             }
         }
@@ -108,12 +219,23 @@ impl SyncEngine {
     }
 
     pub(super) fn prepare(&mut self) -> Result<Option<Upload>> {
-        let tx = self
-            .store
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if self.store.sync_pending()? == Some(false) {
+            return Ok(None);
+        }
+        let tx = self.store.db.transaction()?;
+        Checkpoint::check_scope(&tx, &self.fingerprint)?;
         let checkpoint = Checkpoint::read(&tx)?;
-        if let Some(upload) = checkpoint.upload {
+        if let Some(mut upload) = checkpoint.upload {
+            // The initial pull found no occupied slot. Authenticate the old
+            // outbox and persist a scoped replacement before any transmission.
+            if crypto::legacy(&upload.bytes) {
+                let mut pos = checkpoint.position;
+                let changes = self.key.open_history(&mut pos, &upload.bytes)?;
+                checkpoint.base.apply(changes.iter().cloned())?;
+                upload.bytes = self.key.seal(checkpoint.position, &changes)?;
+                tx.execute("UPDATE sync_checkpoint SET batch=?1", [&upload.bytes])?;
+                tx.commit()?;
+            }
             return Ok(Some(upload));
         }
         let (changes, receipts): (Vec<_>, Vec<_>) = Store::pending_in(&tx)?
@@ -151,10 +273,9 @@ impl SyncEngine {
         checkpoint
             .base
             .apply(self.key.open(&mut position, &upload.bytes)?)?;
-        ensure!(transport.scope() == self.key.scope, "sync scope changed");
-        let outcome = transport.append(upload.cursor, &upload.bytes).await?;
-        ensure!(transport.scope() == self.key.scope, "sync scope changed");
-        Ok(outcome)
+        self.key
+            .append_at(transport, checkpoint.position, &upload.bytes)
+            .await
     }
 
     pub(super) async fn pull(
@@ -164,42 +285,83 @@ impl SyncEngine {
     ) -> Result<usize> {
         let cursor = self.cursor()?;
         let mut page = fetch(transport, &self.key.scope, cursor).await?;
+        // During bounded cleanup a legacy slot may still exist even
+        // though its prefix has already been replaced by a scoped snapshot.
+        if cursor > 0 && page.batches.first().is_some_and(|b| crypto::legacy(b)) {
+            let position = Checkpoint::read(&self.store.db)?.position;
+            if let Some(root) = self.key.verify_legacy_prefix(transport, position).await? {
+                ensure!(root.head >= page.head, "relay lost history");
+                page = root;
+            }
+        }
+        let snapshot = match page.batches.first() {
+            Some(bytes) => compaction::Snapshot::read(&self.key, bytes, cursor, page.head)?,
+            None => None,
+        };
         if let Some((upload, outcome)) = expected {
             ensure!(
                 upload.cursor == cursor && !page.batches.is_empty(),
                 "append is not visible"
             );
             ensure!(
-                (page.batches[0] == upload.bytes) == (outcome == AppendOutcome::Accepted),
+                snapshot.as_ref().map_or_else(
+                    || page.batches[0] == upload.bytes,
+                    |s| s.accepted(cursor, &upload.bytes)
+                ) == (outcome == AppendOutcome::Accepted),
                 "append result disagrees with history"
             );
         }
         if page.batches.is_empty() {
+            self.enroll_empty()?;
             return Ok(0);
         }
 
         // Pin the first observed head so a busy writer cannot keep this pull
         // running forever. Authenticate pages without holding a SQLite lock.
         let head = page.head;
-        let checkpoint = Checkpoint::read(&self.store.db)?;
+        let checkpoint = if self.provisional {
+            Checkpoint::default()
+        } else {
+            Checkpoint::read(&self.store.db)?
+        };
         let mut position = checkpoint.position;
+        let mut legacy = crypto::legacy(&page.batches[0]);
         ensure!(
             position.cursor == cursor,
             "another worker advanced the cursor"
         );
+        if let Some(snapshot) = &snapshot {
+            ensure!(
+                snapshot.contains(position),
+                "snapshot differs from checkpoint"
+            );
+        }
         let mut base = checkpoint.base;
-        let accepted = checkpoint
-            .upload
-            .filter(|upload| upload.bytes == page.batches[0]);
+        let accepted = checkpoint.upload.filter(|upload| {
+            snapshot.as_ref().map_or_else(
+                || upload.bytes == page.batches[0],
+                |s| s.accepted(cursor, &upload.bytes),
+            )
+        });
         if let Some(upload) = &accepted {
-            base = base.apply(self.key.open(&mut position, &upload.bytes)?)?;
+            base = base.apply(self.key.open_history(&mut position, &upload.bytes)?)?;
         }
         let has_remote = position.cursor < head;
-        let mut remote = base.clone();
-        let mut skip = usize::from(accepted.is_some());
+        let (mut remote, mut skip) = if let Some(snapshot) = snapshot {
+            ensure!(page.batches.len() == 1, "invalid snapshot page");
+            position = snapshot.position();
+            (snapshot.state, 1)
+        } else {
+            (base.clone(), usize::from(accepted.is_some()))
+        };
         loop {
             for bytes in page.batches.iter().skip(skip).take(head - position.cursor) {
-                remote = remote.apply(self.key.open(&mut position, bytes)?)?;
+                ensure!(
+                    legacy || !crypto::legacy(bytes),
+                    "legacy batch after scoped history"
+                );
+                legacy = crypto::legacy(bytes);
+                remote = remote.apply(self.key.open_history(&mut position, bytes)?)?;
             }
             if position.cursor == head {
                 break;
@@ -208,36 +370,78 @@ impl SyncEngine {
             let previous_head = page.head;
             page = fetch(transport, &self.key.scope, position.cursor).await?;
             ensure!(page.head >= previous_head, "relay lost history");
-        }
-
-        // Read pending edits under the writer lock so edits made during the
-        // download participate in the merge. A lost race clears no receipts.
-        let tx = Transaction::new_unchecked(&self.store.db, TransactionBehavior::Immediate)?;
-        ensure!(
-            Checkpoint::cursor(&tx)? == cursor,
-            "another worker advanced the cursor"
-        );
-        let cleared = match accepted {
-            Some(upload) => Store::acknowledge_in(&tx, &upload.receipts)?,
-            None => 0,
-        };
-        if has_remote {
-            let pending = Store::pending_in(&tx)?;
-            if cursor == 0 && pending.is_empty() && base.rows.is_empty() {
-                Store::restore_in(&tx, remote.snapshot()?)?;
-            } else {
-                let local = base.apply(pending.into_iter().map(|p| p.change))?;
-                let merged = base.resolve(&local, &remote);
-                install(&self.store, &tx, &merged, &remote)?;
+            // Another device may compact while we are paging. Resume from
+            // the covering snapshot only if it includes our verified prefix.
+            if let Some(snapshot) =
+                compaction::Snapshot::read(&self.key, &page.batches[0], position.cursor, page.head)?
+            {
+                ensure!(
+                    page.batches.len() == 1 && snapshot.contains(position),
+                    "snapshot differs from downloaded history"
+                );
+                position = snapshot.position();
+                remote = snapshot.state;
+                legacy = false;
+                if position.cursor >= head {
+                    break;
+                }
+                skip = 1;
             }
         }
-        Checkpoint::advance(&tx, position, &remote)?;
-        tx.commit()?;
+
+        if legacy {
+            return Err(migration::NeedsBinding(position).into());
+        }
+        let baseline = serde_json::to_vec(&remote.snapshot()?)?;
+        let cleared = retry_busy(|| {
+            // WAL readers do not block writers. If an edit commits while we
+            // plan the merge, restart from a fresh snapshot on this worker.
+            let tx = self.store.db.unchecked_transaction()?;
+            if self.provisional {
+                Checkpoint::init(&tx, &self.fingerprint)?;
+            } else {
+                Checkpoint::check_scope(&tx, &self.fingerprint)?;
+            }
+            ensure!(
+                Checkpoint::cursor(&tx)? == cursor,
+                "another worker advanced the cursor"
+            );
+            let cleared = match &accepted {
+                Some(upload) => Store::acknowledge_in(&tx, &upload.receipts)?,
+                None => 0,
+            };
+            if has_remote {
+                let pending = Store::pending_in(&tx)?;
+                if cursor == 0 && pending.is_empty() && base.rows.is_empty() {
+                    Store::restore_in(&tx, remote.snapshot()?)?;
+                } else {
+                    let local = base.apply(pending.into_iter().map(|p| p.change))?;
+                    let merged = base.resolve(&local, &remote);
+                    install(&self.store, &tx, &local, &merged, &remote)?;
+                }
+            }
+            Checkpoint::advance(&tx, position, &baseline)?;
+            tx.commit()?;
+            Ok(cleared)
+        })?;
+        self.provisional = false;
         if has_remote {
             self.store.data_version = 0;
         }
         Ok(cleared)
     }
+}
+
+fn retry_busy<T>(mut work: impl FnMut() -> Result<T>) -> Result<T> {
+    for delay in [2, 5, 10, 20, 40] {
+        match work() {
+            Err(e) if super::is_busy(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay))
+            }
+            result => return result,
+        }
+    }
+    work()
 }
 
 async fn fetch(transport: &impl Transport, scope: &str, cursor: usize) -> Result<Page> {
@@ -264,6 +468,18 @@ struct State {
 }
 
 impl State {
+    fn from_snapshot(snapshot: &PortableSnapshot) -> Self {
+        let mut state = Self::default();
+        for t in snapshot.todos() {
+            state.rows.insert(t.id, Some(t.clone()));
+        }
+        for &id in snapshot.deleted() {
+            state.rows.insert(id, None);
+        }
+        state.outline = snapshot.outline().to_vec();
+        state
+    }
+
     fn snapshot(&self) -> Result<PortableSnapshot> {
         let mut todos = Vec::new();
         let mut deleted = Vec::new();

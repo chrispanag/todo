@@ -367,18 +367,23 @@ impl Todos {
                 DropTarget::Reorder { to, .. } => self.move_todo(self.list.move_path(from, to), cx),
                 DropTarget::Nest(i) => {
                     let parent = self.list.items[i].key;
-                    let Some(store) = &mut self.store else { return };
-                    match store.nest(&mut self.list, key, parent) {
-                        Ok(()) => {
-                            self.save_error = None;
-                            self.reveal(cx);
-                        }
-                        Err(error) => self.write_failed(error, cx),
-                    }
+                    self.nest(key, parent, cx);
                 }
             }
         }
         cx.notify();
+    }
+    fn nest(&mut self, key: Key, parent: Key, cx: &mut Context<Self>) {
+        let Some(store) = &mut self.store else { return };
+        match store.nest(&mut self.list, key, parent) {
+            Ok(()) => {
+                self.save_error = None;
+                self.reveal(cx);
+            }
+            Err(error) => {
+                self.retry_write(error, cx, move |this, _, cx| this.nest(key, parent, cx))
+            }
+        }
     }
 }
 

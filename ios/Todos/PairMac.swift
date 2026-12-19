@@ -11,6 +11,8 @@ struct PairMac: View {
     @State private var error: String?
     @State private var saving = false
     @State private var paired = false
+    var canRecover = false
+    @State private var recovering = false
     @State private var checking = true
 
     var body: some View {
@@ -24,11 +26,23 @@ struct PairMac: View {
                         ProgressView("Checking Keychain…")
                     } else if paired {
                         Text("Sync key saved").font(.title2.bold())
-                        Text("The key is in Keychain. Pairing alone doesn’t transfer todos.")
+                        if recovering {
+                            Text("Pairing verified. Use Sync Now to finish syncing.")
+                        } else {
+                            Text("The key is in Keychain. Pairing alone doesn’t transfer todos.")
+                            if canRecover {
+                                Button("Recover failed first sync") {
+                                    recovering = true
+                                    paired = false
+                                }
+                            }
+                        }
                     } else if scanning {
                         Scanner { value in
                             scanning = false
-                            if let value, value.hasPrefix("todos-pair-v1."), value.utf8.count < 512 {
+                            if value?.hasPrefix("todos-pair-v1.") == true {
+                                error = "Update Todos on your Mac and generate a new pairing code."
+                            } else if let value, value.hasPrefix("todos-pair-v2."), value.utf8.count < 512 {
                                 qr = value
                             } else {
                                 error = "Couldn’t read a Todos pairing code. Try scanning again."
@@ -44,14 +58,16 @@ struct PairMac: View {
                             .autocorrectionDisabled()
                             .textFieldStyle(.roundedBorder)
                             .disabled(saving)
-                        Button("Save Key") { save(qr) }
+                        Button(recovering ? "Verify with iCloud" : "Save Key") { save(qr) }
                             .buttonStyle(.borderedProminent)
                             .disabled(saving || code.filter { $0 != " " && $0 != "-" }.count != 12)
                         if saving { ProgressView() }
                         Button("Scan Again") { reset() }.disabled(saving)
                     } else {
                         Text("On your Mac, open Todos → Pair iPhone or iPad and generate a QR code.")
-                        Text("Only pair with a Mac you trust. This saves a shared key in Keychain. Pairing alone doesn’t transfer todos.")
+                        Text(recovering
+                             ? "Scan a new invitation from the Mac that synced these lists. Verification reads your iCloud history and saves a separate key for this account. Your original key stays in Keychain."
+                             : "Only pair with a Mac you trust. This saves a shared key in Keychain. Pairing alone doesn’t transfer todos.")
                             .foregroundStyle(.secondary)
                         Button("Scan QR Code") { Task { await scan() } }
                             .buttonStyle(.borderedProminent)
@@ -103,11 +119,17 @@ struct PairMac: View {
 
     private func save(_ payload: String) {
         let input = code
+        let repairPath = recovering ? TodoCommands.directory.path : nil
         saving = true
         error = nil
         Task {
             let failure = await Task.detached(priority: .userInitiated) { () -> String? in
-                guard let message = todos_pair(payload, input) else { return nil }
+                let result = if let repairPath {
+                    todos_recover_pairing(repairPath, payload, input)
+                } else {
+                    todos_pair(payload, input)
+                }
+                guard let message = result else { return nil }
                 defer { todos_free(message) }
                 return String(cString: message)
             }.value
