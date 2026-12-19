@@ -1,6 +1,27 @@
 import SwiftUI
 import os
 
+#if DEBUG
+// Only an isolated Development exchange exposes these to the UI test. The
+// test runner and app share system uptime, but not a filesystem sandbox.
+@MainActor
+enum DeliveryProbe {
+    static var registered = false
+    static var lockedAt: TimeInterval = 0
+    static var backgroundAt: TimeInterval = 0
+    static var readsOnSuspension: UInt64?
+    static var readsOnActivation: UInt64?
+
+    static var detail: String {
+        let ready = registered && todos_delivery_subscribed()
+        let unchanged = readsOnSuspension != nil && readsOnActivation == readsOnSuspension
+        let resumed = readsOnActivation.map { todos_delivery_key_reads() > $0 } ?? false
+        return "registeredAndSubscribed=\(ready) lockedAt=\(lockedAt) backgroundAt=\(backgroundAt) "
+            + "noKeyReads=\(unchanged) readAfterActivation=\(resumed)"
+    }
+}
+#endif
+
 @MainActor
 private final class CloudDelegate: NSObject, UIApplicationDelegate {
     private let log = Logger(subsystem: "com.chrispanag.todos", category: "Sync")
@@ -18,6 +39,7 @@ private final class CloudDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
         log.notice("Registered for silent pushes")
         #if DEBUG
+        DeliveryProbe.registered = true
         print("Todos registered for silent pushes")
         #endif
     }
@@ -30,12 +52,20 @@ private final class CloudDelegate: NSObject, UIApplicationDelegate {
                      fetchCompletionHandler completion: @escaping (UIBackgroundFetchResult) -> Void) {
         let accepted = enabled && todos_cloud_push(userInfo)
         #if DEBUG
+        let wasBackground = application.applicationState == .background
         print("Todos received push", Date().timeIntervalSince1970, "accepted", accepted,
               "foreground", application.applicationState == .active)
         #endif
-        guard accepted, application.applicationState != .active, application.isProtectedDataAvailable else {
-            // Foreground windows consume the pending signal in their regular
-            // loop. Locked devices retain device-only Keychain protection.
+        // The native signal stays pending across lock and foregrounding.
+        // Never start the worker or ask Keychain for a key while locked.
+        guard accepted, application.applicationState != .active else {
+            completion(.noData)
+            return
+        }
+        guard application.isProtectedDataAvailable else {
+            #if DEBUG
+            if wasBackground { DeliveryProbe.lockedAt = ProcessInfo.processInfo.systemUptime }
+            #endif
             completion(.noData)
             return
         }
@@ -46,6 +76,12 @@ private final class CloudDelegate: NSObject, UIApplicationDelegate {
             let result = await Task.detached {
                 todos_sync_notification(path, deadline - ProcessInfo.processInfo.systemUptime)
             }.value
+            #if DEBUG
+            if result > 0, wasBackground, !delivery.finished, application.applicationState == .background,
+               application.isProtectedDataAvailable {
+                DeliveryProbe.backgroundAt = ProcessInfo.processInfo.systemUptime
+            }
+            #endif
             delivery.finish(result < 0 ? .failed : result > 0 ? .newData : .noData)
         }
         Task {
@@ -58,6 +94,7 @@ private final class CloudDelegate: NSObject, UIApplicationDelegate {
 @MainActor
 private final class BackgroundDelivery {
     private var completion: ((UIBackgroundFetchResult) -> Void)?
+    var finished: Bool { completion == nil }
 
     init(_ completion: @escaping (UIBackgroundFetchResult) -> Void) { self.completion = completion }
 
@@ -79,6 +116,7 @@ struct TodosApp: App {
 
 // Each iPad window keeps its own selection, search, drafts and undo history.
 private struct TodosWindow: View {
+    @Environment(\.scenePhase) private var phase
     @State private var store: TodoStore = {
         #if DEBUG
         if let name = ProcessInfo.processInfo.environment["TODOS_UI_TEST"], let id = UUID(uuidString: name) {
@@ -91,6 +129,14 @@ private struct TodosWindow: View {
     var body: some View {
         TodosView(store: store)
             .tint(.iris)
+            #if DEBUG
+            .onChange(of: phase) { _, value in
+                if value == .background, todos_delivery_zone() != nil {
+                    DeliveryProbe.readsOnSuspension = todos_delivery_key_reads()
+                    DeliveryProbe.readsOnActivation = nil
+                }
+            }
+            #endif
     }
 }
 

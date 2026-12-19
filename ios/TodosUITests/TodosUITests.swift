@@ -4,51 +4,114 @@ import XCTest
 final class TodosUITests: XCTestCase {
     private var phone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
 
-    // On a paired development install, wait for the other device to create
-    // a unique fixture. Return its deletion without ever tapping Sync Now.
+    // Both apps use a fresh, empty development zone. The Mac writes slot 0,
+    // the phone deletes the same item in slot 1. No unrelated history can
+    // account for an advance, even if a notification arrives very late.
     func testForegroundExchange() throws {
         let env = ProcessInfo.processInfo.environment
         try XCTSkipUnless(env["TODOS_LIVE_SYNC"] == "1" && env["TODOS_EXCHANGE_ID"] != nil)
         let id = try XCTUnwrap(env["TODOS_EXCHANGE_ID"].flatMap(UUID.init(uuidString:)))
         let title = "Sync check " + id.uuidString.prefix(8)
         continueAfterFailure = false
+        let locked = env["TODOS_TEST_LOCKED"] == "1"
+        let background = locked || env["TODOS_TEST_BACKGROUND"] == "1"
+        let dropped = env["TODOS_DROP_PUSH"] == "1"
+        XCTAssertFalse(dropped && background, "Run fallback polling while the phone stays active.")
         let app = XCUIApplication()
+        app.launchEnvironment["TODOS_EXCHANGE_ID"] = id.uuidString
+        if dropped { app.launchEnvironment["TODOS_DROP_PUSH"] = "1" }
         app.launch()
         XCTAssertTrue(app.buttons["More options"].waitForExistence(timeout: 10))
+        let zone = "TodosDelivery-" + id.uuidString
+        let initial = try deliveryStatus(app, containing: zone)
+        XCTAssertTrue(initial.contains("Use Sync Now"), "Use a fresh exchange UUID.")
+        try enrollDevelopment(app)
+        if !dropped {
+            _ = try deliveryStatus(app, containing: "registeredAndSubscribed=true")
+        }
         app.buttons["Personal"].tap()
         let item = app.buttons[String(title)]
         XCTAssertFalse(item.exists)
-        let background = env["TODOS_TEST_BACKGROUND"] == "1"
         if background {
             XCUIDevice.shared.press(.home)
-            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+            XCTAssertTrue(app.wait(for: .runningBackgroundSuspended, timeout: 30),
+                          "No suspension observed. Run without the debugger.")
         }
-        print("EXCHANGE_READY", Date().timeIntervalSince1970)
+        let ready = ProcessInfo.processInfo.systemUptime
+        print("EXCHANGE_READY", zone, ready, locked ? "Lock before writing" : "")
+        var resume = ready
         if background {
-            // Leave time to inspect the phone checkpoint with no foreground
-            // checks. Delivery is best effort, so always test resume as well.
-            XCTAssertFalse(app.wait(for: .runningForeground, timeout: 30))
-            print("EXCHANGE_RESUME", Date().timeIntervalSince1970)
+            XCTAssertFalse(app.wait(for: .runningForeground, timeout: 90))
+            if locked {
+                print("EXCHANGE_UNLOCK — unlock to the Home Screen")
+                XCTAssertFalse(app.wait(for: .runningForeground, timeout: 30))
+            }
+            resume = ProcessInfo.processInfo.systemUptime
+            print("EXCHANGE_RESUME", resume)
             app.activate()
         }
-        XCTAssertTrue(item.waitForExistence(timeout: 55))
-        print("EXCHANGE_ARRIVED", Date().timeIntervalSince1970)
+        // Include the longest idle polling interval plus network time.
+        XCTAssertTrue(item.waitForExistence(timeout: 120))
+        let advance = try deliveryStatus(app, containing: "before=0 after=1 accepted=0")
+        if background {
+            let field = locked ? "lockedAt" : "backgroundAt"
+            let timestamp = try XCTUnwrap(advance.components(separatedBy: field + "=").dropFirst().first?
+                .split(whereSeparator: { $0.isWhitespace }).first.flatMap { Double($0) })
+            XCTAssertGreaterThan(timestamp, ready, "No matching background callback after suspension.")
+            XCTAssertLessThan(timestamp, resume, "Delivery was too late to prove background work.")
+            XCTAssertTrue(advance.contains(locked ? "trigger=activation" : "trigger=background"), advance)
+            if locked {
+                XCTAssertTrue(advance.contains("backgroundAt=0.0"), advance)
+                XCTAssertTrue(advance.contains("noKeyReads=true"), advance)
+                XCTAssertTrue(advance.contains("readAfterActivation=true"), advance)
+            }
+        } else if dropped {
+            XCTAssertTrue(advance.contains("trigger=poll"), advance)
+        }
+        let evidence = XCTAttachment(string: "ready=\(ready) resume=\(resume)\n\(advance)")
+        evidence.name = "Delivery evidence"
+        evidence.lifetime = .keepAlways
+        add(evidence)
+        print("EXCHANGE_ARRIVED", advance)
         item.swipeLeft(velocity: .slow)
         let delete = app.buttons["Delete"]
         if delete.waitForExistence(timeout: 1) { delete.tap() }
         XCTAssertTrue(item.waitForNonExistence(timeout: 4))
-        print("EXCHANGE_DELETED", Date().timeIntervalSince1970)
-        // Keep the app in the foreground for its automatic upload.
-        XCTAssertFalse(item.waitForExistence(timeout: 10))
+        _ = try deliveryStatus(app, containing: "before=1 after=2 accepted=1", timeout: 90)
+        print("EXCHANGE_DELETED", zone)
+    }
+
+    private func deliveryStatus(_ app: XCUIApplication, containing expected: String,
+                                timeout: TimeInterval = 30) throws -> String {
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+        var detail = ""
+        repeat {
+            app.buttons["More options"].tap()
+            app.buttons["Sync Settings…"].tap()
+            let alert = app.alerts["Sync Settings"]
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            let message = alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "TodosDelivery-")).firstMatch
+            XCTAssertTrue(message.exists, "The app did not open an isolated Development exchange.")
+            detail = message.label
+            alert.buttons["Done"].tap()
+            if detail.contains(expected) { return detail }
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        XCTFail("Missing \(expected) in \(detail)")
+        return detail
     }
 
     // Explicitly opt in on a paired development install. The normal UI tests
     // always use isolated temporary stores with sync disabled.
     func testPairedDevelopmentSync() throws {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["TODOS_LIVE_SYNC"] == "1")
+        let env = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(env["TODOS_LIVE_SYNC"] == "1" && env["TODOS_EXCHANGE_ID"] == nil)
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launch()
+        try enrollDevelopment(app)
+    }
+
+    private func enrollDevelopment(_ app: XCUIApplication) throws {
         let menu = app.buttons["More options"]
         XCTAssertTrue(menu.waitForExistence(timeout: 10))
         menu.tap()
@@ -639,8 +702,12 @@ final class TodosUITests: XCTestCase {
         app.buttons["Pair with Mac"].tap()
         XCTAssertTrue(app.navigationBars["Pair with Mac"].waitForExistence(timeout: 3))
         let scan = app.buttons["Scan QR Code"]
-        XCTAssertTrue(scan.waitForExistence(timeout: 3) || app.staticTexts["Sync key saved"].exists)
-        app.buttons["Cancel"].tap()
+        if scan.waitForExistence(timeout: 3) {
+            app.buttons["Cancel"].tap()
+        } else {
+            XCTAssertTrue(app.staticTexts["Sync key saved"].exists)
+            app.buttons["Done"].tap()
+        }
         XCTAssertTrue(app.buttons["New todo"].waitForExistence(timeout: 3))
     }
 

@@ -130,9 +130,7 @@ impl SyncEngine {
     /// the stable scope from the authenticated transport. Requires an existing
     /// pairing key in Keychain. Only this worker should acknowledge changes.
     pub fn open(store: Store, scope: &str) -> Result<Self> {
-        let key = SyncKey::load()?;
-        #[cfg(any(feature = "ios", test))]
-        let key = key.for_history(scope)?;
+        let key = crate::pairing::SavedPairing::load(&store)?.for_history(scope)?;
         Self::with_key(store, scope, &key)
     }
 

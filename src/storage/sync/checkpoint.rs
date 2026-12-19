@@ -6,6 +6,20 @@ use crate::model::portable::PortableSnapshot;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, Transaction, params};
 
+#[cfg(any(feature = "ios", test))]
+impl super::Store {
+    pub(crate) fn checkpoint_scope(&self) -> Result<Option<[u8; 32]>> {
+        if !super::enrolled(&self.db)? {
+            return Ok(None);
+        }
+        Ok(Some(self.db.query_row(
+            "SELECT scope FROM sync_checkpoint WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Checkpoint {
     pub position: Position,

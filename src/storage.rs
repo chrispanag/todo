@@ -37,29 +37,36 @@ pub fn is_busy(error: &anyhow::Error) -> bool {
         == Some(ErrorCode::DatabaseBusy)
 }
 
-fn data_dir() -> PathBuf {
-    env::var_os("TODOLIST_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::home_dir()
-                .expect("No home directory")
-                .join("Library/Application Support")
-                .join(
-                    if matches!(
-                        crate::cloudkit::manual::environment(),
-                        Some(crate::cloudkit::Environment::Development)
-                    ) {
-                        "Todos Development"
-                    } else {
-                        "Todos"
-                    },
-                )
-        })
+pub(crate) fn data_dir() -> Result<PathBuf> {
+    use crate::cloudkit::{Environment, manual};
+    let delivery = env::var_os("TODOS_EXCHANGE_ID").is_some();
+    if let Some(custom) = env::var_os("TODOLIST_DATA_DIR") {
+        ensure!(
+            !delivery,
+            "Delivery tests require their own data directory."
+        );
+        return Ok(custom.into());
+    }
+    let support = env::home_dir()
+        .context("No home directory")?
+        .join("Library/Application Support");
+    if delivery {
+        let zone =
+            manual::delivery_zone().context("Expected a development build and exchange UUID.")?;
+        return Ok(support.join("Todos Development").join(zone));
+    }
+    Ok(support.join(
+        if matches!(manual::environment(), Some(Environment::Development)) {
+            "Todos Development"
+        } else {
+            "Todos"
+        },
+    ))
 }
 
 impl Store {
     pub fn local() -> Result<Self> {
-        Self::open(&data_dir())
+        Self::open(&data_dir()?)
     }
 
     /// Script invocations target one list without changing the app's preference.
@@ -79,7 +86,7 @@ impl Store {
     }
 
     pub fn local_window() -> Result<Self> {
-        Self::open_window(&data_dir())
+        Self::open_window(&data_dir()?)
     }
 
     // Window callbacks are synchronous. Never spend the worker's five-second

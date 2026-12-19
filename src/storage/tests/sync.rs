@@ -2,8 +2,11 @@ use super::*;
 use simulator::{Device, Relay};
 
 mod compaction;
+#[cfg(target_os = "macos")]
+mod development;
 mod encryption;
 mod recovery;
+mod replacement;
 mod simulator;
 mod transport;
 

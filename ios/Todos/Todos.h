@@ -11,15 +11,21 @@ void todos_free(char * _Nonnull string);
 void todos_close(TodosSession * _Nonnull session);
 
 // Independent of the todo session. Free any returned error with todos_free.
-char * _Nullable todos_pair(const char * _Nonnull qr, const char * _Nonnull code);
-char * _Nullable todos_recover_pairing(const char * _Nonnull folder, const char * _Nonnull qr, const char * _Nonnull code);
-// 1 when a sync key is present, 0 when absent, -1 if Keychain is unavailable.
-int todos_pair_status(void);
+// On success needsWinningMac indicates that only the local key was restored.
+char * _Nullable todos_pair(const char * _Nonnull folder, const char * _Nonnull qr,
+                            const char * _Nonnull code, bool verify, bool * _Nonnull needsWinningMac);
+// 1 for a saved key, 0 for initial pairing, 2 for a restored database without
+// a key, -1 if Keychain or the database is unavailable.
+int todos_pair_status(const char * _Nonnull folder);
 
 // 0 for local builds, 1 for CloudKit development, 2 for production.
 int todos_sync_mode(void);
 #ifdef __OBJC__
 @class NSDictionary;
+@class NSString;
+NSString * _Nullable todos_delivery_zone(void);
+bool todos_delivery_subscribed(void);
+unsigned long long todos_delivery_key_reads(void);
 _Bool todos_cloud_push(NSDictionary * _Nonnull info);
 #endif
 // Background push delivery. 1 for changed, 0 for no work, -1 for failure.

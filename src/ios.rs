@@ -566,30 +566,25 @@ unsafe fn sync_folder(folder: *const c_char, automatic: bool) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn todos_pair_status() -> i32 {
-    crate::pairing::has_key().map(i32::from).unwrap_or(-1)
+unsafe extern "C" fn todos_pair_status(folder: *const c_char) -> i32 {
+    let status = || -> Result<i32> {
+        let path = unsafe { CStr::from_ptr(folder) }.to_str()?;
+        crate::pairing::status(&Store::open(Path::new(path))?)
+    };
+    status().unwrap_or(-1)
 }
 
 // Separate from the session protocol so no secret enters todo JSON or drafts.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn todos_pair(qr: *const c_char, code: *const c_char) -> *mut c_char {
-    let (qr, code) = unsafe { (CStr::from_ptr(qr), CStr::from_ptr(code)) };
-    let (Ok(qr), Ok(code)) = (qr.to_str(), code.to_str()) else {
-        return string("Invalid pairing information.".into());
-    };
-    match crate::pairing::accept(qr, code) {
-        Ok(()) => ptr::null_mut(),
-        Err(error) => string(error.to_string()),
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn todos_recover_pairing(
+unsafe extern "C" fn todos_pair(
     folder: *const c_char,
     qr: *const c_char,
     code: *const c_char,
+    verify: bool,
+    needs_winning_mac: *mut bool,
 ) -> *mut c_char {
-    let recover = || -> Result<()> {
+    use crate::pairing::PairingOutcome;
+    let pair = || -> Result<PairingOutcome> {
         let (path, qr, code) = unsafe {
             (
                 CStr::from_ptr(folder),
@@ -597,12 +592,13 @@ unsafe extern "C" fn todos_recover_pairing(
                 CStr::from_ptr(code),
             )
         };
-        let candidate = crate::pairing::recovery_candidate(qr.to_str()?, code.to_str()?)?;
         let store = Store::open(Path::new(path.to_str()?))?;
-        pollster::block_on(crate::cloudkit::manual::recover(store, candidate))
+        crate::pairing::accept_for_store(store, qr.to_str()?, code.to_str()?, verify)
     };
-    match recover() {
-        Ok(()) => ptr::null_mut(),
+    let result = pair();
+    unsafe { *needs_winning_mac = matches!(result, Ok(PairingOutcome::NeedsWinningMac)) };
+    match result {
+        Ok(_) => ptr::null_mut(),
         Err(error) => string(error.to_string()),
     }
 }

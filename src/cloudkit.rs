@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod development;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -34,10 +36,11 @@ type WriteReply = DynBlock<dyn Fn(i32, *mut NSString)>;
 
 unsafe extern "C" {
     fn todos_cloud_create(identifier: &NSString) -> *mut TDCloudSession;
+    fn todos_cloud_session_zone(session: &TDCloudSession) -> *const NSString;
     fn todos_cloud_cancel(session: &TDCloudSession);
     fn todos_cloud_open(session: &TDCloudSession, reply: &OpenReply);
     fn todos_cloud_subscribe(session: &TDCloudSession);
-    fn todos_cloud_take_push() -> bool;
+    fn todos_cloud_take_push() -> u8;
     fn todos_cloud_fetch(session: &TDCloudSession, cursor: i64, reply: &PageReply);
     fn todos_cloud_compact(
         session: &TDCloudSession,
@@ -160,6 +163,25 @@ async fn response<T>(
     result
 }
 
+fn history_scope(
+    identifier: &str,
+    environment: Environment,
+    zone: &str,
+    account: &str,
+) -> Result<String> {
+    let environment = match environment {
+        Environment::Development => "development",
+        Environment::Production => "production",
+    };
+    Ok(serde_json::to_string(&(
+        "CloudKit",
+        identifier,
+        environment,
+        zone,
+        account,
+    ))?)
+}
+
 impl CloudKitTransport {
     fn subscribe(&self) {
         unsafe { todos_cloud_subscribe(&self.session) }
@@ -199,12 +221,11 @@ impl CloudKitTransport {
             unsafe { todos_cloud_open(&session, &reply) };
         }
         let account = response(&session, receive, REQUEST_TIMEOUT).await?;
-        let environment = match environment {
-            Environment::Development => "development",
-            Environment::Production => "production",
-        };
-        let scope =
-            serde_json::to_string(&("CloudKit", identifier, environment, "TodosSyncV1", account))?;
+        // The session owns this immutable zone ID through the conversion.
+        let zone = unsafe { todos_cloud_session_zone(&session).as_ref() }
+            .context("missing CloudKit zone")?
+            .to_string();
+        let scope = history_scope(identifier, environment, &zone, &account)?;
         Ok(Self {
             session,
             scope,

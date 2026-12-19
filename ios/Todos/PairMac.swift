@@ -11,9 +11,12 @@ struct PairMac: View {
     @State private var error: String?
     @State private var saving = false
     @State private var paired = false
-    var canRecover = false
+    let folder: URL
+    let canRecover: Bool
     @State private var recovering = false
+    @State private var needsWinningMac = false
     @State private var checking = true
+    @State private var unavailable = false
 
     var body: some View {
         NavigationStack {
@@ -24,6 +27,8 @@ struct PairMac: View {
                         .accessibilityHidden(true)
                     if checking {
                         ProgressView("Checking Keychain…")
+                    } else if unavailable {
+                        Text("Couldn’t open your lists or Keychain. Unlock your device and try again.")
                     } else if paired {
                         Text("Sync key saved").font(.title2.bold())
                         if recovering {
@@ -31,7 +36,7 @@ struct PairMac: View {
                         } else {
                             Text("The key is in Keychain. Pairing alone doesn’t transfer todos.")
                             if canRecover {
-                                Button("Recover failed first sync") {
+                                Button("Recover sync key") {
                                     recovering = true
                                     paired = false
                                 }
@@ -63,10 +68,15 @@ struct PairMac: View {
                             .disabled(saving || code.filter { $0 != " " && $0 != "-" }.count != 12)
                         if saving { ProgressView() }
                         Button("Scan Again") { reset() }.disabled(saving)
+                    } else if needsWinningMac {
+                        Text("Local key restored").font(.title2.bold())
+                        Text("This key couldn’t verify the first upload in iCloud. Your edits are safe. Scan a new invitation from the Mac that made the first successful upload.")
+                        Button("Scan Again") { Task { await scan() } }
+                            .buttonStyle(.borderedProminent)
                     } else {
                         Text("On your Mac, open Todos → Pair iPhone or iPad and generate a QR code.")
                         Text(recovering
-                             ? "Scan a new invitation from the Mac that synced these lists. Verification reads your iCloud history and saves a separate key for this account. Your original key stays in Keychain."
+                             ? "Scan a new invitation from the Mac that synced these lists. Todos verifies it with iCloud and saves the key separately. Your lists, drafts and existing keys stay on this device."
                              : "Only pair with a Mac you trust. This saves a shared key in Keychain. Pairing alone doesn’t transfer todos.")
                             .foregroundStyle(.secondary)
                         Button("Scan QR Code") { Task { await scan() } }
@@ -87,10 +97,12 @@ struct PairMac: View {
         }
         .interactiveDismissDisabled(saving)
         .task {
-            let status = await Task.detached { todos_pair_status() }.value
+            let path = folder.path
+            let status = await Task.detached { todos_pair_status(path) }.value
             checking = false
             paired = status == 1
-            if status < 0 { error = "Keychain unavailable. Unlock your device and try again." }
+            recovering = status == 2
+            unavailable = status < 0
         }
         .onChange(of: phase) { _, value in
             if value == .background { reset() }
@@ -119,25 +131,27 @@ struct PairMac: View {
 
     private func save(_ payload: String) {
         let input = code
-        let repairPath = recovering ? TodoCommands.directory.path : nil
+        let path = folder.path
+        let verify = recovering
         saving = true
         error = nil
         Task {
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
-                let result = if let repairPath {
-                    todos_recover_pairing(repairPath, payload, input)
-                } else {
-                    todos_pair(payload, input)
+            let (failure, needsMac) = await Task.detached(priority: .userInitiated) { () -> (String?, Bool) in
+                var needsMac = false
+                guard let message = todos_pair(path, payload, input, verify, &needsMac) else {
+                    return (nil, needsMac)
                 }
-                guard let message = result else { return nil }
                 defer { todos_free(message) }
-                return String(cString: message)
+                return (String(cString: message), false)
             }.value
             saving = false
             code = ""
             error = failure
-            paired = failure == nil
-            if paired { qr = nil }
+            if failure == nil {
+                needsWinningMac = needsMac
+                paired = !needsMac
+                qr = nil
+            }
         }
     }
 }

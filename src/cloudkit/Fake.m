@@ -7,6 +7,7 @@ static NSError *Error(CKErrorCode code) {
 }
 
 @interface TDCloudSession (FakeNotifications)
+@property(nonatomic, strong) CKRecordZoneID *zone;
 - (void)accountChanged:(NSNotification *)note;
 @end
 
@@ -72,6 +73,7 @@ static NSError *Error(CKErrorCode code) {
     CKRecord *record = [self.records[key] copy];
     if ([key.recordName isEqual:@"head"]) {
         if (record) [self.observedHeads setObject:self.records[key] forKey:record];
+        if ([self.fault isEqual:@"offline"]) return reply(nil, Error(CKErrorNetworkUnavailable));
         if ([self.fault isEqual:@"no-head"]) record = nil;
         if ([self.fault isEqual:@"bad-head"]) record[@"nextCursor"] = @(-1);
     }
@@ -88,16 +90,26 @@ static NSError *Error(CKErrorCode code) {
         if ([operation isKindOfClass:CKFetchRecordsOperation.class]) {
             CKFetchRecordsOperation *fetch = (id)operation;
             NSMutableDictionary *results = [NSMutableDictionary dictionary];
+            NSMutableDictionary *errors = [NSMutableDictionary dictionary];
             for (CKRecordID *key in fetch.recordIDs.reverseObjectEnumerator) {
                 if (![self.fault isEqual:@"gap"]) results[key] = self.records[key];
+                if (results[key]) continue;
+                errors[key] = Error(CKErrorUnknownItem);
+                if ([key.recordName isEqual:@"batch-1"]) {
+                    if ([self.fault isEqual:@"missing-error"]) errors[key] = nil;
+                    if ([self.fault isEqual:@"wrong-error"]) errors[key] = Error(CKErrorNetworkUnavailable);
+                    if ([self.fault isEqual:@"wrong-domain"])
+                        errors[key] = [NSError errorWithDomain:NSCocoaErrorDomain code:CKErrorUnknownItem userInfo:nil];
+                }
             }
             if ([self.fault isEqual:@"switch-during-read"]) self.fault = @"switch";
             if (self.replacement && [fetch.recordIDs.lastObject.recordName isEqual:@"batch-63"]) {
                 self.records = [self.replacement.records mutableCopy];
                 self.replacement = nil;
             }
-            fetch.fetchRecordsCompletionBlock(results, results.count == fetch.recordIDs.count
-                ? nil : Error(CKErrorPartialFailure));
+            fetch.fetchRecordsCompletionBlock(results, results.count == fetch.recordIDs.count ? nil :
+                [NSError errorWithDomain:CKErrorDomain code:CKErrorPartialFailure
+                                userInfo:@{ CKPartialErrorsByItemIDKey: errors }]);
             return;
         }
         CKModifyRecordsOperation *save = (id)operation;
@@ -148,7 +160,11 @@ static NSError *Error(CKErrorCode code) {
             [self.assets addObject:url];
             batch[@"ciphertextAsset"] = [[CKAsset alloc] initWithFileURL:url];
         }
-        [self.records removeObjectsForKeys:save.recordIDsToDelete ?: @[]];
+        // Simulate an incomplete retirement despite a successful response.
+        for (CKRecordID *key in save.recordIDsToDelete) {
+            if ([self.fault isEqual:@"partial-delete"] && [key isEqual:save.recordIDsToDelete.firstObject]) continue;
+            [self.records removeObjectForKey:key];
+        }
         self.records[head.recordID] = head;
         if ([self.fault isEqual:@"race"]) {
             batch[@"ciphertext"] = [@"winner" dataUsingEncoding:NSUTF8StringEncoding];
@@ -183,6 +199,10 @@ TDCloudSession *todos_cloud_fake_session(TDFakeCloud *cloud) NS_RETURNS_RETAINED
     TDCloudSession *session = [[TDCloudSession alloc] initWithContainer:(id)cloud];
     cloud.openingSession = session;
     return session;
+}
+
+void todos_cloud_fake_set_zone(TDCloudSession *session, NSString *name) {
+    session.zone = [[CKRecordZoneID alloc] initWithZoneName:name ownerName:CKCurrentUserDefaultName];
 }
 
 void todos_cloud_fake_swap_after_read(TDFakeCloud *cloud, TDFakeCloud *replacement) {

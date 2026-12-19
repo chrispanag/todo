@@ -83,9 +83,75 @@ impl SyncEngine {
 }
 
 #[cfg(any(feature = "ios", test))]
+impl super::Store {
+    // A verified Keychain write may outlive the process that prepared it.
+    // Look up the destination only for the same unchanged, rejected outbox.
+    // finish_recovery checks it again atomically with the checkpoint update.
+    pub(crate) fn prepared_pairing_scope(&self) -> Result<Option<[u8; 32]>> {
+        use rusqlite::OptionalExtension;
+        if !self.db.table_exists(None, "sync_pairing_recovery")? {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT r.new_scope FROM sync_pairing_recovery r
+                 JOIN sync_checkpoint c ON c.scope=r.old_scope
+                 WHERE c.singleton=1 AND c.cursor=0
+                   AND r.batch IS c.batch AND r.receipts IS c.receipts
+                 ORDER BY r.rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
+#[cfg(any(feature = "ios", test))]
 impl SyncEngine {
-    // Recovery is an explicit iOS operation. Never replace the original
-    // Keychain item, or redirect an accepted prefix or ambiguous upload.
+    // A replacement phone may have the database but no Keychain item.
+    // Require the *same* key and account. Check the original chain tip
+    // (also covered by compacted snapshots) without pulling, acknowledging
+    // a staged upload or changing any SQLite state.
+    pub(crate) async fn verify_restored_pairing(
+        store: &super::Store,
+        transport: &impl Transport,
+        candidate: &super::SyncKey,
+    ) -> Result<crate::pairing::PairingOutcome> {
+        use crate::pairing::PairingOutcome;
+        let scope = transport.scope();
+        let fingerprint = candidate.checkpoint_scope(scope);
+        super::Checkpoint::check_scope(&store.db, &fingerprint)?;
+        let cp = super::Checkpoint::read(&store.db)?;
+        let key = BatchKey::from_key(candidate, scope);
+        if let Some(upload) = cp.upload {
+            let mut at = cp.position;
+            cp.base.apply(key.open_history(&mut at, &upload.bytes)?)?;
+        }
+        let mut outcome = PairingOutcome::Complete;
+        if cp.position.cursor > 0 {
+            key.check_tip(transport, cp.position).await?;
+        } else {
+            // The local key can open the staged upload even when another
+            // Mac won slot zero. Never mistake a fetch error for a lost race.
+            let page = fetch(transport, scope, 0).await?;
+            if let Some(first) = page.batches.first() {
+                let authenticated = if super::compaction::is_snapshot(first) {
+                    super::compaction::Snapshot::read(&key, first, 0, page.head).is_ok()
+                } else {
+                    key.open_history(&mut Position::default(), first).is_ok()
+                };
+                if !authenticated {
+                    outcome = PairingOutcome::NeedsWinningMac;
+                }
+            }
+        }
+        super::Checkpoint::check_scope(&store.db, &fingerprint)?;
+        Ok(outcome)
+    }
+
+    // A failed first sync can require a *different* key. Never redirect
+    // an accepted prefix or ambiguous upload.
     pub(crate) async fn recover_pairing(
         mut store: super::Store,
         transport: &impl Transport,

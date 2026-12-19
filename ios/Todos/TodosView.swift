@@ -241,7 +241,7 @@ struct TodosView: View {
                 Button("OK", role: .cancel) {}
             } message: { Text(store.saveError ?? "") }
         }
-        .sheet(isPresented: $pairing) { PairMac(canRecover: store.syncAvailable && store.syncIssue != nil) }
+        .sheet(isPresented: $pairing) { PairMac(folder: store.folder, canRecover: store.syncAvailable) }
         .alert("Sync Settings", isPresented: Binding(
             get: { syncStatus != nil }, set: { if !$0 { syncStatus = nil } }
         ), presenting: syncStatus) { status in
@@ -296,7 +296,7 @@ struct TodosView: View {
             guard scenePhase == .active, store.settings != nil, store.syncAvailable else { return }
             var activated = true
             while !Task.isCancelled {
-                if paging.progress == 0 && !paging.settling {
+                if UIApplication.shared.isProtectedDataAvailable, paging.progress == 0 && !paging.settling {
                     await store.syncIfDue(activated: activated)
                     activated = false
                 }

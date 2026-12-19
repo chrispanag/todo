@@ -6,7 +6,36 @@
 #import <objc/runtime.h>
 #endif
 
-static NSString *const SubscriptionID = @"TodosSyncV1.changes";
+// Only signed development builds can opt in to an isolated delivery test.
+// The same validated identifier selects the SQLite directory, history scope,
+// subscription, and notification filter. Never reuse the regular zone.
+NSString *todos_delivery_zone(void) {
+    static NSString *zone;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"TodosCloudKitEnvironment"]
+                isEqual:@"Development"]) return;
+        NSString *value = NSProcessInfo.processInfo.environment[@"TODOS_EXCHANGE_ID"];
+        NSUUID *uuid = value ? [[NSUUID alloc] initWithUUIDString:value] : nil;
+        if (uuid) zone = [@"TodosDelivery-" stringByAppendingString:uuid.UUIDString];
+    });
+    return zone;
+}
+
+static NSString *SubscriptionID(NSString *zone) {
+    return [zone stringByAppendingString:@".changes"];
+}
+
+static atomic_bool Subscribed;
+bool todos_delivery_subscribed(void) {
+    return atomic_load(&Subscribed);
+}
+
+static void SubscriptionReady(CKRecordZoneID *zone) {
+    if (![zone.zoneName isEqual:todos_delivery_zone()]) return;
+    atomic_store(&Subscribed, true);
+    fprintf(stderr, "DELIVERY_SUBSCRIBED zone=%s\n", zone.zoneName.UTF8String);
+}
 // The private zone contains a head, ciphertext batches and, after
 // compaction, an encrypted snapshot at slot zero. No query indexes or CloudKit change tokens are needed.
 static NSString *const ZoneName = @"TodosSyncV1";
@@ -74,6 +103,10 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 @property(nonatomic, strong) CKContainer *container;
 @property(nonatomic, strong) CKDatabase *database;
 @property(nonatomic, strong) CKRecordZoneID *zone;
+@property(nonatomic) BOOL requireExistingZone;
+// Only the signed Mac test helper installs this hook. It must persist
+// ownership for the verified account before we can create the zone.
+@property(nonatomic, copy) int32_t (^authorizeDelivery)(NSString *, int32_t);
 @property(nonatomic, copy) NSString *account;
 @property(atomic) BOOL invalidated;
 @property(atomic) BOOL cancelled;
@@ -93,7 +126,8 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
         _operations = NSHashTable.weakObjectsHashTable;
         _container = container;
         _database = container.privateCloudDatabase;
-        _zone = [[CKRecordZoneID alloc] initWithZoneName:ZoneName ownerName:CKCurrentUserDefaultName];
+        _zone = [[CKRecordZoneID alloc] initWithZoneName:todos_delivery_zone() ?: ZoneName
+                                              ownerName:CKCurrentUserDefaultName];
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(accountChanged:)
             name:CKAccountChangedNotification object:nil];
     }
@@ -128,7 +162,8 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (self.cancelled || self.invalidated || now < self.checkSubscriptionAfter || todos_cloud_retry_after() > 0) return;
     self.checkSubscriptionAfter = now + 300;
-    [self.database fetchSubscriptionWithID:SubscriptionID completionHandler:^(CKSubscription *found, NSError *error) {
+    NSString *subscription = SubscriptionID(self.zone.zoneName);
+    [self.database fetchSubscriptionWithID:subscription completionHandler:^(CKSubscription *found, NSError *error) {
         if (self.cancelled || self.invalidated) return;
         if (error && !IsError(error, CKErrorUnknownItem)) {
             os_log_error(OS_LOG_DEFAULT, "Todos subscription lookup failed (%ld)", (long)error.code);
@@ -140,6 +175,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
                 [((CKRecordZoneSubscription *)found).zoneID isEqual:self.zone] &&
                 found.notificationInfo.shouldSendContentAvailable) {
                 self.checkSubscriptionAfter = NSProcessInfo.processInfo.systemUptime + 21600;
+                SubscriptionReady(self.zone);
                 os_log(OS_LOG_DEFAULT, "Todos silent subscription verified");
             }
             return;
@@ -147,7 +183,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
         [self verify:^(NSString *problem) {
             if (problem) return;
             CKRecordZoneSubscription *sub = [[CKRecordZoneSubscription alloc]
-                initWithZoneID:self.zone subscriptionID:SubscriptionID];
+                initWithZoneID:self.zone subscriptionID:subscription];
             CKNotificationInfo *info = [CKNotificationInfo new];
             info.shouldSendContentAvailable = YES;
             sub.notificationInfo = info;
@@ -158,6 +194,7 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
                     return;
                 }
                 self.checkSubscriptionAfter = NSProcessInfo.processInfo.systemUptime + 21600;
+                SubscriptionReady(self.zone);
                 os_log(OS_LOG_DEFAULT, "Todos silent subscription saved");
             }];
         }];
@@ -192,7 +229,19 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
         [self verify:^(NSString *problem) { reply(self.account, problem); }];
     };
     [self.database fetchRecordZoneWithID:self.zone completionHandler:^(CKRecordZone *zone, NSError *failure) {
-        if (!IsError(failure, CKErrorZoneNotFound)) return ready(zone, failure);
+        BOOL missing = IsError(failure, CKErrorZoneNotFound);
+        if (failure && !missing) return ready(zone, failure);
+        if (self.cancelled || self.invalidated) return reply(nil, @"iCloud account changed");
+        if ([self.zone.zoneName hasPrefix:@"TodosDelivery-"]) {
+            if (self.authorizeDelivery) {
+                if (!self.authorizeDelivery(self.account, missing))
+                    return reply(nil, @"Could not confirm delivery enrollment. Check the UUID, iCloud account and local fixture.");
+            } else if (missing) {
+                return reply(nil, @"Missing delivery zone. Check the Mac enrollment, UUID and iCloud account.");
+            }
+        }
+        if (!missing) return ready(zone, nil);
+        if (self.requireExistingZone) return reply(nil, @"Missing test zone. Check the UUID and iCloud account.");
         if (self.cancelled || self.invalidated) return reply(nil, @"iCloud account changed");
         CKRecordZone *newZone = [[CKRecordZone alloc] initWithZoneID:self.zone];
         [self.database saveRecordZone:newZone completionHandler:ready];
@@ -399,33 +448,51 @@ void todos_cloud_open(TDCloudSession *session, TDOpenReply reply) {
     @autoreleasepool { [session open:reply]; }
 }
 
+NSString *todos_cloud_session_zone(TDCloudSession *session) {
+    return session.zone.zoneName;
+}
+
 void todos_cloud_subscribe(TDCloudSession *session) {
     @autoreleasepool { [session subscribe]; }
 }
 
 // Push payloads are wake-ups only. Authentication, ordering and the actual
 // contents always come from the normal encrypted history.
-static atomic_bool PushPending;
+static atomic_uchar PushPending;
 
 bool todos_cloud_push(NSDictionary *info) {
     CKNotification *note = [CKNotification notificationFromRemoteNotificationDictionary:info];
+    NSString *zone = todos_delivery_zone() ?: ZoneName;
     // CloudKit may prune the container or zone from a coalesced notification.
     // Always require our subscription and reject mismatches when provided.
     if (![note isKindOfClass:CKRecordZoneNotification.class] ||
-        ![note.subscriptionID isEqual:SubscriptionID] ||
+        ![note.subscriptionID isEqual:SubscriptionID(zone)] ||
         (note.containerIdentifier && ![note.containerIdentifier isEqual:
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"TodosCloudKitContainer"]]))
         return false;
     CKRecordZoneNotification *change = (CKRecordZoneNotification *)note;
     if (change.databaseScope != CKDatabaseScopePrivate ||
-        (change.recordZoneID && ![change.recordZoneID.zoneName isEqual:ZoneName])) return false;
+        (change.recordZoneID && ![change.recordZoneID.zoneName isEqual:zone])) return false;
     os_log(OS_LOG_DEFAULT, "Todos received a private zone notification");
-    atomic_store(&PushPending, true);
+    uint8_t signal = 1;
+    if (todos_delivery_zone()) {
+        if ([NSProcessInfo.processInfo.environment[@"TODOS_DROP_PUSH"] isEqual:@"1"]) {
+            fprintf(stderr, "DELIVERY_DROPPED zone=%s\n", zone.UTF8String);
+            return false;
+        }
+#if TARGET_OS_OSX
+        // Received runs on the main thread. The sync worker must not call AppKit.
+        if (NSApp && !NSApp.active) signal = 2;
+        fprintf(stderr, "DELIVERY_RECEIVED zone=%s unfocused=%s\n", zone.UTF8String,
+                signal == 2 ? "true" : "false");
+#endif
+    }
+    atomic_store(&PushPending, signal);
     return true;
 }
 
-bool todos_cloud_take_push(void) {
-    return atomic_exchange(&PushPending, false);
+uint8_t todos_cloud_take_push(void) {
+    return atomic_exchange(&PushPending, 0);
 }
 
 #if TARGET_OS_OSX
@@ -435,6 +502,7 @@ static void Received(id __unused delegate, SEL __unused selector, NSApplication 
 
 static void Registered(id __unused delegate, SEL __unused selector, NSApplication *__unused app, NSData *__unused token) {
     os_log(OS_LOG_DEFAULT, "Todos registered for silent pushes");
+    if (todos_delivery_zone()) fprintf(stderr, "DELIVERY_REGISTERED zone=%s\n", todos_delivery_zone().UTF8String);
 }
 
 static void RegistrationFailed(id __unused delegate, SEL __unused selector, NSApplication *__unused app, NSError *error) {

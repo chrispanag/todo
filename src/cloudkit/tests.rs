@@ -1,7 +1,7 @@
 use super::*;
 use pollster::block_on;
 
-#[link(name = "todos_cloudkit_fake", kind = "static")]
+#[link(name = "todos_cloudkit_tests", kind = "static")]
 unsafe extern "C" {
     fn todos_cloud_fake_new() -> *mut NSObject;
     fn todos_cloud_fake_session(cloud: &NSObject) -> *mut TDCloudSession;
@@ -35,10 +35,13 @@ impl Fake {
         self.connect(Environment::Development)
     }
 
+    pub(super) fn session(&self) -> Retained<TDCloudSession> {
+        unsafe { Retained::from_raw(todos_cloud_fake_session(&self.0)) }.unwrap()
+    }
+
     fn connect(&self, env: Environment) -> Result<CloudKitTransport> {
-        let session = unsafe { Retained::from_raw(todos_cloud_fake_session(&self.0)) }.unwrap();
         block_on(CloudKitTransport::open(
-            session,
+            self.session(),
             "iCloud.example.Tests",
             env,
         ))

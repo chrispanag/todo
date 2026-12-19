@@ -3,7 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>UIBackgroundModes</key>
-    <array><string>remote-notification</string></array>
+    <array>
+        <string>fetch</string>
+        <string>remote-notification</string>
+    </array>
     <key>TodosCloudKitEnvironment</key>
     <string>$(TODOS_RUNTIME)</string>
     <key>TodosCloudKitContainer</key>

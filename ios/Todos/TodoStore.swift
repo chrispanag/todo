@@ -100,9 +100,15 @@ private final class Session: Sendable {
 
 struct TodoCommands {
     static let syncMode = todos_sync_mode()
-    static let directory = URL.applicationSupportDirectory.appending(
-        path: syncMode == 1 ? "Todos Development" : "Todos"
-    )
+    static let directory: URL = {
+        let folder = URL.applicationSupportDirectory.appending(path: syncMode == 1 ? "Todos Development" : "Todos")
+        if let zone = todos_delivery_zone() { return URL.temporaryDirectory.appending(path: zone) }
+        // A misconfigured live test must never open the user's regular store.
+        if ProcessInfo.processInfo.environment["TODOS_EXCHANGE_ID"] != nil {
+            return URL.temporaryDirectory.appending(path: UUID().uuidString)
+        }
+        return folder
+    }()
     let folder: URL
 
     init(folder: URL = directory) { self.folder = folder }
@@ -118,7 +124,7 @@ struct TodoCommands {
 
 @MainActor @Observable
 final class TodoStore {
-    private let folder: URL
+    let folder: URL
     @ObservationIgnored private var session: Session?
     // A window can have one Quick Add and one edit in progress. Never
     // carry a deferred write across a successful save, discard or switch.
@@ -169,7 +175,13 @@ final class TodoStore {
 
     func syncStatus() throws -> SyncStatus {
         guard syncAvailable, let session else { throw StoreError(message: "Sync unavailable.") }
-        return try session.run(.syncStatus)
+        let status: SyncStatus = try session.run(.syncStatus)
+        #if DEBUG && os(iOS)
+        if todos_delivery_zone() != nil {
+            return SyncStatus(detail: status.detail + "\n" + DeliveryProbe.detail, paused: status.paused)
+        }
+        #endif
+        return status
     }
 
     func pauseSync(_ paused: Bool) throws {
@@ -179,6 +191,11 @@ final class TodoStore {
     }
 
     func syncIfDue(activated: Bool) async {
+        #if DEBUG && os(iOS)
+        if activated, DeliveryProbe.readsOnSuspension != nil, DeliveryProbe.readsOnActivation == nil {
+            DeliveryProbe.readsOnActivation = todos_delivery_key_reads()
+        }
+        #endif
         guard syncAvailable, !syncing, session?.syncDue(activated: activated) == true else { return }
         _ = await syncNow(automatic: true)
     }

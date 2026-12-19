@@ -2,6 +2,7 @@
 //! separate random code is shown after the sender hides the QR image.
 mod keychain;
 
+use crate::storage::Store;
 use anyhow::{Result, anyhow, ensure};
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -30,15 +31,107 @@ fn service() -> &'static str {
 #[derive(Clone)]
 pub(crate) struct SyncKey(Zeroizing<[u8; 32]>);
 
+pub(crate) enum SavedPairing {
+    Primary(SyncKey),
+    #[cfg(any(feature = "ios", test))]
+    Restored(SyncKey),
+}
+
+// A restored key belongs to one exact checkpoint scope. A stale primary
+// key or first-sync correction on this phone must not shadow it. The
+// engine still checks the account and key against SQLite on every open.
+#[cfg(any(feature = "ios", test))]
+fn restored_service(fingerprint: [u8; 32]) -> String {
+    format!(
+        "{}.restore.{}",
+        service(),
+        URL_SAFE_NO_PAD.encode(fingerprint)
+    )
+}
+
+impl SavedPairing {
+    pub(crate) fn read(
+        _store: &Store,
+        read: impl Fn(&str) -> Result<Option<SyncKey>>,
+    ) -> Result<Option<Self>> {
+        #[cfg(any(feature = "ios", test))]
+        if let Some(current) = _store.checkpoint_scope()? {
+            // Before the SQLite switch the corrected key lives under the
+            // prepared fingerprint. After the switch it is the current one.
+            if let Some(target) = _store.prepared_pairing_scope()?
+                && let Some(key) = read(&restored_service(target))?
+            {
+                return Ok(Some(Self::Restored(key)));
+            }
+            if let Some(key) = read(&restored_service(current))? {
+                return Ok(Some(Self::Restored(key)));
+            }
+        }
+        Ok(read(service())?.map(Self::Primary))
+    }
+
+    pub(crate) fn load(store: &Store) -> Result<Self> {
+        Self::read(store, keychain::read)?
+            .ok_or_else(|| anyhow!("Pair this device before syncing."))
+    }
+
+    pub(crate) fn for_history(self, scope: &str) -> Result<SyncKey> {
+        self.resolve(scope, keychain::read)
+    }
+
+    pub(crate) fn resolve(
+        self,
+        _scope: &str,
+        _read: impl Fn(&str) -> Result<Option<SyncKey>>,
+    ) -> Result<SyncKey> {
+        match self {
+            Self::Primary(key) => {
+                #[cfg(any(feature = "ios", test))]
+                if let Some(corrected) = _read(&key.recovery_service(_scope))? {
+                    return Ok(corrected);
+                }
+                Ok(key)
+            }
+            #[cfg(any(feature = "ios", test))]
+            Self::Restored(key) => Ok(key),
+        }
+    }
+}
+
+// Exercise the same protected Keychain API during a delivery test without
+// reading a user's pairing or leaving per-run items on the phone.
+#[cfg(target_os = "ios")]
+pub(crate) fn probe_delivery_keychain(run: uuid::Uuid) -> Result<()> {
+    ensure!(
+        keychain::read(&format!("local.todolist.test.delivery.{run}"))?.is_none(),
+        "Unexpected delivery test Keychain item."
+    );
+    Ok(())
+}
+
 impl SyncKey {
+    // Both participants know the run ID. This is only for synthetic
+    // records in the matching disposable Development zone.
+    pub(crate) fn delivery_fixture(run: uuid::Uuid) -> Self {
+        use sha2::{Digest, Sha256};
+        let bytes = Sha256::new()
+            .chain_update(b"TodosDelivery-fixture-v1\0")
+            .chain_update(run.as_bytes())
+            .finalize();
+        Self(Zeroizing::new(bytes.into()))
+    }
+
+    // Three independently launched test clients share synthetic data only.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn compaction_fixture(run: uuid::Uuid) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(Zeroizing::new(Sha256::digest(run.as_bytes()).into()))
+    }
+
     pub(crate) fn generate() -> Result<Self> {
         let mut bytes = Zeroizing::new([0; 32]);
         random(&mut *bytes)?;
         Ok(Self(bytes))
-    }
-
-    pub(crate) fn load() -> Result<Self> {
-        keychain::read(service())?.ok_or_else(|| anyhow!("Pair this device before syncing."))
     }
 
     // A verified repair applies only to this original pairing and history.
@@ -50,16 +143,6 @@ impl SyncKey {
             service(),
             URL_SAFE_NO_PAD.encode(self.checkpoint_scope(scope))
         )
-    }
-
-    #[cfg(any(feature = "ios", test))]
-    pub(crate) fn save_recovery(&self, scope: &str, candidate: &Self) -> Result<()> {
-        keychain::store(&self.recovery_service(scope), candidate)
-    }
-
-    #[cfg(any(feature = "ios", test))]
-    pub(crate) fn for_history(self, scope: &str) -> Result<Self> {
-        Ok(keychain::read(&self.recovery_service(scope))?.unwrap_or(self))
     }
 
     // Local identifier only. Never send this fingerprint to the transport.
@@ -206,15 +289,102 @@ pub fn invite() -> Result<Invitation> {
     wrap(&key, now()?)
 }
 
-#[cfg(any(feature = "ios", test))]
-pub(crate) fn recovery_candidate(qr: &str, code: &str) -> Result<SyncKey> {
-    unwrap_invitation(qr, code, now()?)
-}
-
+// Initial offline pairing. iOS checks the store first in accept_for_store.
 pub fn accept(qr: &str, code: &str) -> Result<()> {
     let key = unwrap_invitation(qr, code, now()?)?;
     keychain::store(service(), &key)
 }
+
+#[cfg(any(feature = "ios", test))]
+pub(crate) fn status(store: &Store) -> Result<i32> {
+    Ok(if SavedPairing::read(store, keychain::read)?.is_some() {
+        1
+    } else if store.checkpoint_scope()?.is_some() {
+        2
+    } else {
+        0
+    })
+}
+
+#[cfg(any(feature = "ios", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PairingOutcome {
+    Complete,
+    NeedsWinningMac,
+}
+
+#[cfg(any(feature = "ios", test))]
+pub(crate) fn accept_for_store(
+    store: Store,
+    qr: &str,
+    code: &str,
+    verify: bool,
+) -> Result<PairingOutcome> {
+    if verify {
+        let candidate = unwrap_invitation(qr, code, now()?)?;
+        return pollster::block_on(crate::cloudkit::manual::recover(store, candidate));
+    }
+    // Recheck at save time. A restored database must never bind the first
+    // invitation scanned, even if the sheet opened before enrollment.
+    ensure!(
+        store.checkpoint_scope()?.is_none(),
+        "Verify this invitation with iCloud."
+    );
+    accept(qr, code)?;
+    Ok(PairingOutcome::Complete)
+}
+
+#[cfg(any(feature = "ios", test))]
+pub(crate) async fn recover(
+    store: Store,
+    transport: &impl crate::sync::Transport,
+    candidate: &SyncKey,
+) -> Result<PairingOutcome> {
+    recover_with(store, transport, candidate, keychain::read, keychain::store).await
+}
+
+#[cfg(any(feature = "ios", test))]
+pub(crate) async fn recover_with(
+    store: Store,
+    transport: &impl crate::sync::Transport,
+    candidate: &SyncKey,
+    read: impl Fn(&str) -> Result<Option<SyncKey>>,
+    save: impl FnOnce(&str, &SyncKey) -> Result<()>,
+) -> Result<PairingOutcome> {
+    use crate::sync::SyncEngine;
+    let fingerprint = candidate.checkpoint_scope(transport.scope());
+    let checkpoint = store.checkpoint_scope()?;
+    if checkpoint == Some(fingerprint) {
+        let outcome = SyncEngine::verify_restored_pairing(&store, transport, candidate).await?;
+        save(&restored_service(fingerprint), candidate)?;
+        return Ok(outcome);
+    }
+    // An enrolled outbox belongs to the effective key, which can itself
+    // be a restore or correction. Before enrollment only the primary can
+    // locate a correction. Never create an undiscoverable chain of repairs.
+    let original = if checkpoint.is_some() {
+        SavedPairing::read(&store, &read)?
+            .map(|pairing| pairing.resolve(transport.scope(), &read))
+            .transpose()?
+    } else {
+        read(service())?
+    };
+    let original = original.ok_or_else(|| {
+        anyhow!("This invitation doesn't match your saved lists. Check your iCloud account and scan the Mac that synced them.")
+    })?;
+    SyncEngine::recover_pairing(store, transport, &original, candidate, |scope| {
+        let service = match checkpoint {
+            Some(_) => restored_service(fingerprint),
+            None => original.recovery_service(scope),
+        };
+        save(&service, candidate)
+    })
+    .await?;
+    Ok(PairingOutcome::Complete)
+}
+
+#[cfg(test)]
+pub(crate) use keychain::DisposableKeychain;
 
 #[cfg(test)]
 mod tests {

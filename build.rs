@@ -29,12 +29,14 @@ fn main() {
         .compile("todos_cloudkit");
     println!("cargo::rustc-link-lib=framework=CloudKit");
     println!("cargo::rustc-link-lib=framework=Foundation");
-    // Only the Rust test target links the separate fake CloudKit archive.
+    // Only the Rust test target links the separate CloudKit test archive.
     println!("cargo::rerun-if-changed=src/cloudkit/Fake.m");
+    println!("cargo::rerun-if-changed=src/cloudkit/Development.m");
     native
         .cargo_metadata(false)
         .file("src/cloudkit/Fake.m")
-        .compile("todos_cloudkit_fake");
+        .file("src/cloudkit/Development.m")
+        .compile("todos_cloudkit_tests");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;

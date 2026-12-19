@@ -1,8 +1,11 @@
 //! Both manual and foreground sync use one exclusive worker per process.
 //! Only a manual request can enroll a new store.
+#[cfg(all(test, target_os = "macos"))]
+mod delivery;
+
 use super::{CloudKitTransport, Environment};
 use crate::{
-    pairing::SyncKey,
+    pairing::{SavedPairing, SyncKey},
     storage::Store,
     sync::{SyncEngine, SyncReport, Transport},
 };
@@ -66,6 +69,9 @@ fn settings() -> Option<&'static Settings> {
     static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
     SETTINGS
         .get_or_init(|| {
+            if std::env::var_os("TODOS_EXCHANGE_ID").is_some() && delivery_zone().is_none() {
+                return None;
+            }
             let bundle = NSBundle::mainBundle();
             let value = |key| {
                 let item = bundle.objectForInfoDictionaryKey(&NSString::from_str(key))?;
@@ -82,6 +88,15 @@ fn settings() -> Option<&'static Settings> {
 /// None for ordinary local builds.
 pub fn environment() -> Option<Environment> {
     settings().map(|settings| settings.environment)
+}
+
+/// A separate SQLite store and private zone for a development push test.
+pub fn delivery_zone() -> Option<String> {
+    unsafe extern "C" {
+        fn todos_delivery_zone() -> *const NSString;
+    }
+    // The native bridge retains the validated identifier for process lifetime.
+    unsafe { todos_delivery_zone().as_ref() }.map(ToString::to_string)
 }
 
 // Poll on the notification worker itself. Dropping the future here releases
@@ -191,10 +206,16 @@ async fn execute(
 ) -> Result<(SyncReport, bool)> {
     let settings = settings().context("CloudKit is not configured in this build.")?;
     let _pass = Pass::begin()?;
-    if automatic {
-        super::automatic::started();
-    }
-    let result = exchange(settings, open, automatic, background).await;
+    let trigger = automatic.then(|| super::automatic::started(background));
+    let result = exchange(settings, open, automatic, background)
+        .await
+        .map(|(report, before)| {
+            if let Some(trigger) = trigger {
+                trigger.record(before, &report);
+            }
+            let changed = before != report.cursor;
+            (report, changed)
+        });
     super::automatic::completed(
         result.as_ref().ok().map(|(_, changed)| *changed),
         retry_after(),
@@ -228,12 +249,62 @@ impl CompactionRetry {
     }
 }
 
+// A disposable exchange must work with any existing pairing state, including
+// a restored key that belongs exclusively to a different checkpoint.
+enum ExchangeKey {
+    Saved(SavedPairing),
+    Delivery { zone: String, run: uuid::Uuid },
+}
+
+impl ExchangeKey {
+    fn load(
+        environment: Environment,
+        zone: Option<String>,
+        saved: impl FnOnce() -> Result<SavedPairing>,
+        probe: impl FnOnce(uuid::Uuid) -> Result<()>,
+    ) -> Result<Self> {
+        let Some(zone) = zone else {
+            return saved().map(Self::Saved);
+        };
+        ensure!(
+            matches!(environment, Environment::Development),
+            "Invalid delivery environment."
+        );
+        let id = zone
+            .strip_prefix("TodosDelivery-")
+            .context("Invalid delivery zone.")?;
+        let run = uuid::Uuid::parse_str(id)?;
+        ensure!(
+            id == run.to_string().to_uppercase(),
+            "Invalid delivery UUID."
+        );
+        probe(run)?;
+        Ok(Self::Delivery { zone, run })
+    }
+
+    fn for_history(self, scope: &str) -> Result<SyncKey> {
+        match self {
+            Self::Saved(saved) => saved.for_history(scope),
+            Self::Delivery { zone, run } => {
+                // Check the actual session, including a cached connection, before
+                // allowing a public test identifier to stand in for a secret.
+                let [provider, _, mode, actual, _]: [String; 5] = serde_json::from_str(scope)?;
+                ensure!(
+                    provider == "CloudKit" && mode == "development" && actual == zone,
+                    "Delivery history mismatch."
+                );
+                Ok(SyncKey::delivery_fixture(run))
+            }
+        }
+    }
+}
+
 async fn exchange(
     settings: &Settings,
     open: impl FnOnce() -> Result<Store>,
     automatic: bool,
     background: bool,
-) -> Result<(SyncReport, bool)> {
+) -> Result<(SyncReport, usize)> {
     ensure!(
         retry_after().is_zero(),
         "iCloud is busy. Please retry later."
@@ -245,7 +316,16 @@ async fn exchange(
             "Automatic sync is not enabled."
         );
     }
-    let key = SyncKey::load()?;
+    let key = ExchangeKey::load(
+        settings.environment,
+        delivery_zone(),
+        || SavedPairing::load(&store),
+        |_run| {
+            #[cfg(target_os = "ios")]
+            crate::pairing::probe_delivery_keychain(_run)?;
+            Ok(())
+        },
+    )?;
     // Keep an authenticated transport warm between foreground checks. It
     // verifies the account around each operation. Discard it on any error.
     static SESSION: Mutex<Option<CloudKitTransport>> = Mutex::new(None);
@@ -254,7 +334,6 @@ async fn exchange(
         Some(transport) if automatic => transport,
         _ => CloudKitTransport::connect(&settings.container, settings.environment).await?,
     };
-    #[cfg(any(feature = "ios", test))]
     let key = key.for_history(transport.scope())?;
     let mut engine = SyncEngine::with_key(store, transport.scope(), &key)?;
     let before = engine.cursor()?;
@@ -265,7 +344,6 @@ async fn exchange(
     } else {
         engine.sync_with_legacy_import(&mut transport).await?
     };
-    let changed = before != report.cursor;
     transport.subscribe();
     // Maintenance must never consume the background notification budget.
     // The edits are already durable. Discard a failed maintenance session
@@ -285,34 +363,126 @@ async fn exchange(
                     retry_after(),
                 ));
                 eprintln!("CloudKit compaction deferred: {error}");
-                return Ok((report, changed));
+                return Ok((report, before));
             }
             *retry = None;
         }
     }
     *SESSION.lock().unwrap() = Some(transport);
-    Ok((report, changed))
+    Ok((report, before))
 }
 
 #[cfg(any(feature = "ios", test))]
-pub(crate) async fn recover(store: Store, candidate: SyncKey) -> Result<()> {
+pub(crate) async fn recover(
+    store: Store,
+    candidate: SyncKey,
+) -> Result<crate::pairing::PairingOutcome> {
     let settings = settings().context("CloudKit is not configured in this build.")?;
     let _pass = Pass::begin()?;
     ensure!(
         retry_after().is_zero(),
         "iCloud is busy. Please retry later."
     );
-    let original = SyncKey::load()?;
     let transport = CloudKitTransport::connect(&settings.container, settings.environment).await?;
-    SyncEngine::recover_pairing(store, &transport, &original, &candidate, |scope| {
-        original.save_recovery(scope, &candidate)
-    })
-    .await
+    crate::pairing::recover(store, &transport, &candidate).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_avoids_missing_and_stale_device_pairings() -> Result<()> {
+        let run = uuid::Uuid::new_v4();
+        let zone = format!("TodosDelivery-{}", run.to_string().to_uppercase());
+        let scope = serde_json::to_string(&[
+            "CloudKit",
+            "iCloud.example",
+            "development",
+            &zone,
+            "account",
+        ])?;
+        let expected = SyncKey::delivery_fixture(run).checkpoint_scope(&scope);
+        for existing in [None, Some(SyncKey::generate()?)] {
+            let mut consulted = false;
+            let mut probed = None;
+            let key = ExchangeKey::load(
+                Environment::Development,
+                Some(zone.clone()),
+                || {
+                    consulted = true;
+                    Ok(SavedPairing::Primary(
+                        existing.context("No primary pairing")?,
+                    ))
+                },
+                |id| {
+                    probed = Some(id);
+                    Ok(())
+                },
+            )?;
+            assert!(!consulted);
+            assert_eq!(probed, Some(run));
+            assert_eq!(key.for_history(&scope)?.checkpoint_scope(&scope), expected);
+        }
+        assert_ne!(
+            SyncKey::delivery_fixture(uuid::Uuid::new_v4()).checkpoint_scope(&scope),
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_keys_require_matching_development_history_and_available_probe() {
+        let zone = format!(
+            "TodosDelivery-{}",
+            uuid::Uuid::new_v4().to_string().to_uppercase()
+        );
+        let load = |mode, name: &str| {
+            ExchangeKey::load(
+                mode,
+                Some(name.to_owned()),
+                || panic!("invalid delivery must never fall back to a real key"),
+                |_| Ok(()),
+            )
+        };
+        assert!(load(Environment::Production, &zone).is_err());
+        assert!(load(Environment::Development, "TodosSyncV1").is_err());
+        assert!(load(Environment::Development, "TodosDelivery-bad").is_err());
+        for (mode, actual) in [
+            ("development", "TodosSyncV1"),
+            ("production", zone.as_str()),
+        ] {
+            let scope =
+                serde_json::to_string(&["CloudKit", "iCloud.example", mode, actual, "account"])
+                    .unwrap();
+            assert!(
+                load(Environment::Development, &zone)
+                    .unwrap()
+                    .for_history(&scope)
+                    .is_err()
+            );
+        }
+        assert!(
+            ExchangeKey::load(
+                Environment::Development,
+                Some(zone),
+                || panic!("a failed probe must not read the normal pairing"),
+                |_| anyhow::bail!("Keychain unavailable"),
+            )
+            .is_err()
+        );
+        for mode in [Environment::Production, Environment::Development] {
+            assert!(
+                ExchangeKey::load(
+                    mode,
+                    None,
+                    || anyhow::bail!("Keychain unavailable"),
+                    |_| panic!("regular sync must not use a probe")
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn compaction_retries_are_scoped_and_respect_server_delays() {

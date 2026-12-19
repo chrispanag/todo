@@ -13,7 +13,7 @@ Pairing saves a shared key for encrypted sync. Both devices keep their existing 
 
 Invitations expire in the app after five minutes. If you switch away from the Mac window, generate a fresh invitation. Keep both parts private. Anyone who records both can recover the key even after the app stops accepting the invitation. Closing the window cannot revoke a copied key.
 
-The [pairing code](src/pairing.rs) uses Argon2id with a fresh salt and a random 12-character code to derive a wrapping key. The QR contains an authenticated, encrypted copy of the sync key. Version 2 invitations authenticate the CloudKit environment and container. Update both apps and regenerate older QR codes. Existing pairings remain valid. Pairing works offline. On Mac, Todos uses the default Keychain. On iOS, the item is [available only while unlocked on that device](https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly). Todos refuses to replace a different key. After a failed first sync, iOS can [verify a corrected key](#upgrading-and-recovering-first-sync) and keep it separately. This does not rotate an established key.
+The [pairing code](src/pairing.rs) uses Argon2id with a fresh salt and a random 12-character code to derive a wrapping key. The QR contains an authenticated, encrypted copy of the sync key. Version 2 invitations authenticate the CloudKit environment and container. Update both apps and regenerate older QR codes. Existing pairings remain valid. Initial pairing works offline. On Mac, Todos uses the default Keychain. On iOS, the item is [available only while unlocked on that device](https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly). It stays behind when you restore a backup onto another device. [Recover your sync key](#recover-your-sync-key) with the Mac that synced these lists.
 
 ## Personal and Work
 
@@ -215,11 +215,22 @@ Use the same iCloud account and environment on both devices. Development builds 
 3. Edit the same title offline on both devices, reconnect and wait for both apps to catch up. Check that the first title stays on the original and the competing edit appears once as a conflict copy.
 4. Inspect the private development database in [CloudKit Console](https://icloud.developer.apple.com/). Expect only the [head and encrypted batches](#native-cloudkit-transport). Retry a sync without edits and check that the head stays unchanged.
 
-### Upgrading and recovering first sync
+### Recover your sync key
 
 Update all devices before syncing. If you have version 1 history, first run **Sync Now** on the updated Mac. Confirm only if the iCloud account and environment are the ones you used previously. Older batches authenticate the shared key and the chain but cannot prove which account created them. The Mac appends an authenticated version 2 record that binds that chain to this account. Older clients cannot read the upgraded history.
 
-If the first sync fails because an iPhone or iPad has the wrong key, run **Sync Now** on the Mac that owns the history. On iOS, open **Pair with Mac → Recover failed first sync**, scan a fresh invitation from that Mac and choose **Verify with iCloud**. This separate recovery action reads and verifies the history before saving an account-specific key in Keychain. It preserves the original key, local todos, drafts and pending edits. Run **Sync Now** on iOS to finish. Recovery refuses an empty or unbound history and any checkpoint with accepted changes. If two devices raced to make the first upload, recovery can replace the queued ciphertext only after authenticating a different winner at slot zero. Local edits remain queued. If the app closes after Keychain saves the verified repair, the next sync finishes the checkpoint update from a local recovery record. Only the matching key and unchanged rejected upload can complete that repair.
+**On a replacement iPhone or iPad**, sign in to the same iCloud account. Open **More options → Pair with Mac**. If a key is already present, choose **Recover sync key**. Scan a new invitation from the Mac that synced these lists, enter its code and choose **Verify with iCloud**. If you scanned the wrong Mac, choose **Scan Again**. Run **Sync Now** on iOS after verification.
+
+Todos checks the invitation against the restored database’s account and key fingerprint. For an established history it also checks that iCloud still contains the saved checkpoint, including after compaction. Only a matching key is saved, in a separate Keychain item. Recovery leaves existing keys, accepted history, drafts, local edits and unconfirmed uploads intact. The next sync reconciles any outstanding upload before sending newer edits.
+
+**If the first sync failed because of a wrong key**, run **Sync Now** on the Mac that owns the history and follow the same steps on iOS. Switching to a different key requires a verified, account-bound history and a device with no accepted checkpoint. If two devices raced to make the first upload, recovery can replace the queued ciphertext only after authenticating a different winner at slot zero. Local edits remain queued. If the app closes after Keychain saves the verified repair, the next sync finishes the checkpoint update from a local recovery record. Only the matching key and unchanged rejected upload can complete that repair.
+
+If you restored a backup after losing the race to upload the first batch, you may need both Macs. First recover the key used to prepare the phone’s pending upload. If you see **Local key restored**, choose **Scan Again** and scan the Mac that made the first successful upload. Todos keeps the local key so it can verify the pending upload before switching to the key that verifies the iCloud history. Wait for **Pairing verified** before using **Sync Now**.
+
+Run `cargo test --locked --lib storage::tests::sync::replacement` for backup and retry tests. They cover a rejected first upload as well as a wrong invitation followed by the right one, an accepted upload with an unconfirmed reply, a newer offline edit, a private draft, a tombstone and empty queues.
+
+- Use `python3 -B packaging/recovery.py --simulator SIMULATOR_UDID` on a booted iOS simulator for the iOS Keychain and offline test transport. The test binary uses its own temporary application identity. It also checks the delivery test key and Keychain read counter.
+- With [Development signing configured](#configure-cloudkit), `python3 -B packaging/recovery.py` runs both restore scenarios in separate disposable CloudKit zones with temporary macOS Keychain items. A physical phone restore also tests iOS backup and camera behavior.
 
 ### Automatic sync
 
@@ -229,7 +240,7 @@ Once each device has a sync checkpoint, the [scheduler](src/cloudkit/automatic.r
 - A [private zone subscription](https://developer.apple.com/documentation/cloudkit/ckrecordzonesubscription) sends a silent hint. Each device fetches and authenticates the encrypted history. No todo contents or pairing keys go in a notification. Both devices need internet access. No local network permission is needed.
 - To catch missed notifications, the apps check iCloud every five to ten seconds after activity. Checks slow to thirty and eventually sixty seconds when idle. Failures use exponential backoff and respect CloudKit retry delays. A push received during a delay stays pending until an automatic pass can start. Pending edits survive restarts.
 - Each foreground sync request has a 60-second timeout. A large history can take longer overall as each new page gets a fresh timeout. If a request stalls, the worker cancels the session and the next sync checks whether any unconfirmed upload reached iCloud.
-- [Background delivery](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app) depends on iOS. An unlocked phone can fetch changes after a silent push. The worker has a twenty-second network budget. On timeout it cancels outstanding batch operations and leaves unconfirmed uploads available for the next sync. When the Keychain is locked or iOS delays delivery, the next foreground pass catches up. The Mac app must be running.
+- iOS enables **Background fetch** and **Remote notifications** for [CloudKit zone notifications](https://developer.apple.com/documentation/cloudkit/ckrecordzonenotification). Apple can [delay, coalesce or drop a silent push](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app). An unlocked phone can fetch changes after a silent push. The worker has a twenty-second network budget. On timeout it cancels outstanding batch operations and leaves unconfirmed uploads available for the next sync. When protected data is unavailable, the callback skips the worker and leaves its signal pending. The next foreground pass after unlocking catches up. The Mac app must be running.
 
 To return to local builds set `TODOS_CLOUDKIT = Off` and rebuild. This leaves the separate development database in place.
 
@@ -242,7 +253,19 @@ TEST_RUNNER_TODOS_LIVE_SYNC=1 xcodebuild test \
   -parallel-testing-enabled NO -only-testing:TodosUITests/TodosUITests/testPairedDevelopmentSync
 ```
 
-To test automatic delivery, run the same command with `-only-testing:TodosUITests/TodosUITests/testForegroundExchange` and set `TEST_RUNNER_TODOS_EXCHANGE_ID` to a new UUID. Once the test prints `EXCHANGE_READY`, add a Personal todo on the Mac named `Sync check ` followed by the first eight uppercase characters of that UUID. The phone waits for the todo and deletes it. Verify the deletion appears on the Mac without pressing **Sync Now**. Set `TEST_RUNNER_TODOS_TEST_BACKGROUND=1` to send the phone to the Home Screen for 30 seconds before resuming the test.
+### Verify automatic delivery
+
+Follow the [Mac delivery test](packaging/delivery.md) to enroll a disposable private zone, launch the signed Mac app and collect its log. Use a fresh UUID for each case. Both apps derive the test key from this UUID and use separate SQLite stores. Keep real data out of the test zone. The exchange works even if the phone has only a restored pairing or has never been paired. The phone uses a temporary folder, waits for the Mac to write the first batch and returns its deletion as the second batch. Leave the Mac running and unfocused.
+
+Run the command above with `-only-testing:TodosUITests/TodosUITests/testForegroundExchange`, `TEST_RUNNER_TODOS_EXCHANGE_ID="$TODOS_EXCHANGE_ID"` and one setting below. At `EXCHANGE_READY`, run `python3 -B packaging/delivery.py write` on the Mac. Use a real phone without an attached debugger. The test saves its evidence in the Xcode test result.
+
+| Case | Setting | Required evidence |
+|---|---|---|
+| Suspended and unlocked | `TEST_RUNNER_TODOS_TEST_BACKGROUND=1` | Keep the phone unlocked on the Home Screen for 90 seconds. After XCTest observes suspension, a matching push must advance the checkpoint from 0 to 1 without an upload. The app must record completion while still in the background, before the runner requests activation. |
+| Locked | `TEST_RUNNER_TODOS_TEST_LOCKED=1` | Lock the phone at `EXCHANGE_READY`, wait for data protection to engage, then write on the Mac. Unlock to the Home Screen at `EXCHANGE_UNLOCK`. The app must receive a matching push while protected data is unavailable, attempt zero Keychain reads between backgrounding and activation, then advance from 0 to 1 on activation. |
+| Dropped push | `TEST_RUNNER_TODOS_DROP_PUSH=1` | The phone stays active, ignores push hints and must advance on a scheduled poll. The 120-second wait includes the 60-second idle interval and network time. |
+
+After `EXCHANGE_DELETED`, use the Mac log check and cleanup steps in the [delivery test](packaging/delivery.md). A background test fails if iOS withholds the push, even when the item appears on resume. This keeps foreground catch-up separate from evidence of background delivery.
 
 ### Production
 
@@ -318,6 +341,8 @@ CloudKit atomically replaces `batch-0`, checks the head and deletes up to 128 co
 
 Run `cargo test --locked --lib storage::tests::sync::compaction` for offline edits, interrupted cleanup and lost replies.
 
+Use the [signed development compaction test](packaging/compaction.md) to check these cases against real CloudKit in a disposable private zone.
+
 Run `cargo test --locked --lib cloudkit` to exercise native operations with a [test database](src/cloudkit/Fake.m), including an encrypted exchange between two SQLite stores. These tests use no iCloud account.
 
 The [signing configuration](#configure-cloudkit) supplies the environment and container. The Rust environment argument scopes the local checkpoint and cannot switch Apple’s server environment.
@@ -369,7 +394,7 @@ Opening the engine leaves a new database provisional. The first successful pull 
 ## Checks
 
 ```sh
-python3 -B packaging/test_cloudkit.py
+python3 -B -m unittest discover -s packaging
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked

@@ -1,7 +1,7 @@
 //! Foreground scheduling shared by the Mac and iOS. The short UI timer only
 //! checks local SQLite state. Network work runs separately on a worker.
 use super::manual;
-use crate::storage::Store;
+use crate::{storage::Store, sync::SyncReport};
 use anyhow::Result;
 use std::{
     sync::{LazyLock, Mutex},
@@ -12,7 +12,10 @@ use std::{
 struct Schedule {
     next: Option<Instant>,
     retry_until: Option<Instant>,
-    wake_pending: bool,
+    activation_pending: bool,
+    // Native signal 1 is a matching push. 2 also witnessed an unfocused Mac.
+    push_pending: u8,
+    delivery: Option<String>,
     // First queued edit, last change and the outline and queue revisions.
     batch: Option<(Instant, Instant, (i64, i64))>,
     idle: u8,
@@ -21,11 +24,11 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn due(&mut self, now: Instant, edits: Option<(i64, i64)>, wake: bool) -> bool {
+    fn due(&mut self, now: Instant, edits: Option<(i64, i64)>, activated: bool) -> bool {
         // A timer tick can observe a push during backoff, or lose the race
         // for the worker. Keep it until an automatic pass actually starts.
-        self.wake_pending |= wake;
-        let wake = self.wake_pending;
+        self.activation_pending |= activated;
+        let wake = self.activation_pending || self.push_pending != 0;
         if self.retry_until.is_some_and(|until| now < until) {
             return false;
         }
@@ -56,8 +59,30 @@ impl Schedule {
             || (self.failures == 0 && (edits.is_some() || wake))
     }
 
-    fn started(&mut self) {
-        self.wake_pending = false;
+    fn started(&mut self, now: Instant, background: bool) -> Trigger {
+        // Attribute a pass only after winning the worker. A push coinciding
+        // with a due poll, activation or local edit cannot prove early wake.
+        let activated = std::mem::take(&mut self.activation_pending);
+        let pushed = std::mem::take(&mut self.push_pending);
+        let early_ms = self
+            .next
+            .map_or(0, |next| next.saturating_duration_since(now).as_millis());
+        let name = if background && pushed != 0 {
+            "background"
+        } else if background || self.batch.is_some() {
+            "other"
+        } else if activated {
+            "activation"
+        } else if pushed == 2 && early_ms > 0 {
+            "unfocused-push"
+        } else if pushed == 1 && early_ms > 0 {
+            "push"
+        } else if pushed == 0 && self.next.is_some_and(|next| now >= next) && self.failures == 0 {
+            "poll"
+        } else {
+            "other"
+        };
+        Trigger { name, early_ms }
     }
 
     fn complete(&mut self, now: Instant, changed: Option<bool>, retry_after: Duration) {
@@ -104,6 +129,12 @@ pub fn status(store: &Store) -> Result<Status> {
         None => "Local",
     };
     let mut detail = format!("{environment} · End-to-end encrypted");
+    if let Some(zone) = manual::delivery_zone() {
+        detail.push_str(&format!("\n{zone}"));
+        if let Some(delivery) = &SCHEDULE.lock().unwrap().delivery {
+            detail.push_str(&format!("\n{delivery}"));
+        }
+    }
     let Some(pending) = store.sync_pending()? else {
         detail.push_str("\nUse Sync Now to enable automatic sync on this device.");
         return Ok(Status {
@@ -160,15 +191,39 @@ pub fn due(store: &Store, activated: bool) -> bool {
     } else {
         None
     };
+    let mut schedule = SCHEDULE.lock().unwrap();
     let pushed = unsafe { super::todos_cloud_take_push() };
-    SCHEDULE
-        .lock()
-        .unwrap()
-        .due(Instant::now(), edits, activated || pushed)
+    if pushed != 0 {
+        schedule.push_pending = pushed;
+    }
+    schedule.due(Instant::now(), edits, activated)
 }
 
-pub(super) fn started() {
-    SCHEDULE.lock().unwrap().started();
+pub(super) struct Trigger {
+    name: &'static str,
+    early_ms: u128,
+}
+
+pub(super) fn started(background: bool) -> Trigger {
+    SCHEDULE.lock().unwrap().started(Instant::now(), background)
+}
+
+impl Trigger {
+    pub(super) fn record(&self, before: usize, report: &SyncReport) {
+        let Some(zone) = manual::delivery_zone() else {
+            return;
+        };
+        let detail = format!(
+            "trigger={} before={before} after={} accepted={} early_ms={}",
+            self.name, report.cursor, report.accepted, self.early_ms,
+        );
+        eprintln!("DELIVERY_SYNC zone={zone} {detail}");
+        // Keep only the most recent checkpoint advance for the opt-in UI test.
+        // An idle foreground refresh must not erase background evidence.
+        if report.cursor > before {
+            SCHEDULE.lock().unwrap().delivery = Some(detail);
+        }
+    }
 }
 
 pub(super) fn completed(changed: Option<bool>, retry_after: Duration) {
@@ -207,7 +262,7 @@ mod tests {
         assert!(!schedule.due(now + Duration::from_secs(59), None, false));
         assert!(schedule.due(now + Duration::from_secs(60), None, false));
         assert!(schedule.due(now, None, true));
-        schedule.started();
+        schedule.started(now, false);
         assert!(!schedule.due(now, Some((1, 1)), false));
         schedule.complete(now, Some(false), Duration::ZERO);
         assert!(schedule.due(now + Duration::from_secs(5), None, false));
@@ -244,11 +299,11 @@ mod tests {
         schedule.complete(now, None, Duration::ZERO);
         assert!(!schedule.due(now, Some((1, 1)), true));
         assert!(schedule.due(now + Duration::from_secs(2), Some((1, 1)), false));
-        schedule.started();
+        schedule.started(now, false);
         schedule.complete(now, None, Duration::from_secs(60));
         assert!(!schedule.due(now + Duration::from_secs(59), Some((1, 1)), true));
         assert!(schedule.due(now + Duration::from_secs(60), Some((1, 1)), false));
-        schedule.started();
+        schedule.started(now, false);
         schedule.complete(now, Some(false), Duration::ZERO);
         assert!(!schedule.due(now, Some((1, 1)), false));
     }
@@ -291,15 +346,46 @@ mod tests {
             schedule.complete(now, Some(false), Duration::from_secs(8));
         }
         let at = |s| now + Duration::from_secs(s);
-        assert!(!schedule.due(at(2), None, true));
+        schedule.push_pending = 2;
+        assert!(!schedule.due(at(2), None, false));
         assert!(!schedule.due(at(7), None, false));
         // Normal idle polling would wait a full minute. No new push arrives.
         assert!(schedule.due(at(8), None, false));
         assert!(schedule.due(at(9), Some((1, 1)), false));
-        schedule.started();
+        assert_eq!(schedule.started(at(9), false).name, "other");
         schedule.complete(at(9), Some(false), Duration::ZERO);
         assert!(!schedule.due(at(10), None, false));
         assert!(schedule.due(at(14), None, false));
+    }
+
+    #[test]
+    fn only_a_matching_push_that_beats_polling_proves_early_delivery() {
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        for (signal, activation, start, background, expected) in [
+            (2, false, 1, false, "unfocused-push"),
+            (1, false, 1, false, "push"),
+            (2, false, 60, false, "other"), // worker didn't actually start early
+            (2, true, 1, false, "activation"),
+            (1, false, 61, true, "background"),
+            (0, false, 61, true, "other"),
+            (0, false, 60, false, "poll"),
+        ] {
+            let mut schedule = Schedule::default();
+            for _ in 0..15 {
+                schedule.complete(now, Some(false), Duration::ZERO);
+            }
+            assert!(!schedule.due(at(1), None, false));
+            schedule.push_pending = signal;
+            assert!(schedule.due(at(start), None, activation));
+            let trigger = schedule.started(at(start), background);
+            assert_eq!(trigger.name, expected);
+            if expected == "unfocused-push" {
+                assert_eq!(trigger.early_ms, 59_000);
+            }
+            assert_eq!(schedule.push_pending, 0);
+            assert!(!schedule.activation_pending);
+        }
     }
 
     #[test]
