@@ -15,6 +15,7 @@ block2 = "0.6"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 chrono = { version = "0.4", features = ["serde"] }
 core-foundation = "0.10"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 futures-channel = "0.3"
 getrandom = "0.4"
 objc2 = "0.6"

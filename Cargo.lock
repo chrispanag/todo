@@ -6045,6 +6045,7 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "core-foundation",
+ "dispatch2",
  "futures-channel",
  "getrandom 0.4.4",
  "gpui",

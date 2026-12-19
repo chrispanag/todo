@@ -52,6 +52,7 @@ impl Checkpoint {
             params![scope, serde_json::to_vec(&State::default().snapshot()?)?],
         )?;
 
+        crate::storage::Store::track_sync_queue(tx)?;
         // A restored snapshot can have no pending edits but still contains
         // live rows and tombstones unknown to the empty sync baseline.
         tx.execute_batch(
@@ -61,6 +62,18 @@ impl Checkpoint {
              UPDATE change_tracking SET outline_pending=1 WHERE EXISTS(SELECT 1 FROM todos);",
         )?;
         Ok(())
+    }
+
+    pub fn position(db: &Connection) -> Result<Position> {
+        let (cursor, previous): (i64, Vec<u8>) = db.query_row(
+            "SELECT cursor,previous FROM sync_checkpoint WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(Position {
+            cursor: cursor.try_into()?,
+            previous: previous.as_slice().try_into()?,
+        })
     }
 
     pub fn cursor(db: &Connection) -> Result<usize> {

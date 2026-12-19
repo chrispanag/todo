@@ -155,6 +155,11 @@ impl Store {
             }
             tx.commit()?;
         }
+        if sync::enrolled(&db)? && !db.table_exists(None, "sync_queue_generation")? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            Self::track_sync_queue(&tx)?;
+            tx.commit()?;
+        }
         let last: String =
             db.query_row("SELECT last_view FROM preferences", [], |row| row.get(0))?;
         let view = parse_view(&last)?;

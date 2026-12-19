@@ -338,3 +338,146 @@ fn pairing_repair_keeps_an_unconfirmed_or_accepted_first_upload() -> Result<()> 
     assert_eq!(device.store.sync_pending()?, Some(false));
     Ok(())
 }
+
+#[test]
+fn replacement_after_final_page_cannot_be_overwritten_by_compaction() -> Result<()> {
+    let key = SyncKey::generate()?;
+    let (fa, fb) = (Fake::new(), Fake::new());
+    let (mut a, mut b) = (fa.open()?, fb.open()?);
+    let (d, e, f) = (tempdir()?, tempdir()?, tempdir()?);
+    let mut left = SyncEngine::with_key(Store::open(d.path())?, a.scope(), &key)?;
+    let mut right = SyncEngine::with_key(Store::open(e.path())?, b.scope(), &key)?;
+    left.enroll_fixture()?;
+    let first = left.seal_fixture(&[])?;
+    for (engine, cloud, title) in [(&mut left, &mut a, "A"), (&mut right, &mut b, "B")] {
+        block_on(cloud.append(0, &first))?;
+        block_on(engine.pull(cloud, None))?;
+        for _ in 1..63 {
+            let bytes = engine.seal_fixture(&[])?;
+            block_on(cloud.append(engine.cursor()?, &bytes))?;
+            block_on(engine.pull(cloud, None))?;
+        }
+        engine.store.add_title(TodoView::Personal, title)?;
+        block_on(engine.sync(cloud))?;
+    }
+    assert!(block_on(left.sync_with_legacy_import(&mut b)).is_err());
+    assert!(block_on(left.sync_batched(&mut b)).is_err());
+    fa.swap_after_read(&fb);
+    assert!(block_on(left.compact(&mut a)).is_err());
+    assert_eq!(
+        block_on(a.fetch(63))?.batches,
+        block_on(b.fetch(63))?.batches
+    );
+    block_on(right.compact(&mut a))?;
+    assert!(block_on(left.sync_with_legacy_import(&mut a)).is_err());
+    assert!(block_on(left.sync_batched(&mut a)).is_err());
+    assert_eq!(block_on(right.sync_with_legacy_import(&mut a))?.cursor, 64);
+    let mut fresh = SyncEngine::with_key(Store::open(f.path())?, a.scope(), &key)?;
+    block_on(fresh.sync(&mut a))?;
+    assert_eq!(
+        fresh.store.portable_snapshot()?,
+        right.store.portable_snapshot()?
+    );
+    assert_eq!(fresh.store.load()?[0].todo.title, "B");
+    Ok(())
+}
+
+#[test]
+fn verified_repair_resumes_after_keychain_save_and_database_failure() -> Result<()> {
+    let fake = Fake::new();
+    let mut cloud = fake.open()?;
+    let right = SyncKey::generate()?;
+    let wrong = SyncKey::generate()?;
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let mut writer = SyncEngine::with_key(Store::open(a.path())?, cloud.scope(), &right)?;
+    let mut reader = SyncEngine::with_key(Store::open(b.path())?, cloud.scope(), &wrong)?;
+    reader.enroll_fixture()?;
+    reader.store.add_title(TodoView::Work, "Keep local edits")?;
+    reader.prepare()?.unwrap();
+    let queued = reader.store.pending_changes()?;
+    writer.store.add_title(TodoView::Personal, "Mac")?;
+    block_on(writer.sync(&mut cloud))?;
+    reader.store.db.execute_batch(
+        "CREATE TRIGGER fail BEFORE UPDATE OF scope ON sync_checkpoint
+         BEGIN SELECT RAISE(ABORT,'disk fault'); END;",
+    )?;
+    let mut saved = false;
+    assert!(
+        block_on(SyncEngine::recover_pairing(
+            reader.store,
+            &cloud,
+            &wrong,
+            &right,
+            |_| {
+                saved = true;
+                Ok(())
+            }
+        ))
+        .is_err()
+    );
+    assert!(saved);
+    let store = Store::open(b.path())?;
+    store.db.execute_batch("DROP TRIGGER fail")?;
+    assert!(
+        SyncEngine::with_key(Store::open(b.path())?, cloud.scope(), &SyncKey::generate()?).is_err()
+    );
+    let mut resumed = SyncEngine::with_key(store, cloud.scope(), &right)?;
+    assert_eq!(resumed.store.pending_changes()?, queued);
+    assert_eq!(block_on(resumed.sync(&mut cloud))?.accepted, 1);
+    drop(resumed);
+    let mut again = SyncEngine::with_key(Store::open(b.path())?, cloud.scope(), &right)?;
+    assert_eq!(block_on(again.sync(&mut cloud))?.accepted, 0);
+    assert_eq!(again.store.portable_snapshot()?.todos().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn legacy_marker_can_be_confirmed_after_concurrent_compaction() -> Result<()> {
+    use crate::sync::{AppendOutcome, Page};
+    struct AutoCompact {
+        cloud: crate::cloudkit::CloudKitTransport,
+        key: SyncKey,
+    }
+    impl Transport for AutoCompact {
+        fn scope(&self) -> &str {
+            self.cloud.scope()
+        }
+        async fn fetch(&self, cursor: usize) -> Result<Page> {
+            self.cloud.fetch(cursor).await
+        }
+        async fn append(&mut self, cursor: usize, b: &[u8]) -> Result<AppendOutcome> {
+            let outcome = self.cloud.append(cursor, b).await?;
+            let dir = tempdir()?;
+            let mut other =
+                SyncEngine::with_key(Store::open(dir.path())?, self.cloud.scope(), &self.key)?;
+            other.sync(&mut self.cloud).await?;
+            other.compact(&mut self.cloud).await?;
+            Ok(outcome)
+        }
+    }
+    let fake = Fake::new();
+    let key = SyncKey::generate()?;
+    let mut cloud = fake.open()?;
+    let dir = tempdir()?;
+    let mut dev = SyncEngine::with_key(Store::open(dir.path())?, cloud.scope(), &key)?;
+    dev.enroll_fixture()?;
+    for i in 0..63 {
+        let bytes = dev.legacy_fixture(&[])?;
+        block_on(cloud.append(i, &bytes))?;
+        dev.store.db.execute(
+            "UPDATE sync_checkpoint SET cursor=cursor+1, previous=?1",
+            [&bytes[bytes.len() - 16..]],
+        )?;
+    }
+    let mut transport = AutoCompact { cloud, key };
+    assert_eq!(
+        block_on(dev.sync_with_legacy_import(&mut transport))?.cursor,
+        64
+    );
+    assert_eq!(
+        block_on(dev.sync_with_legacy_import(&mut transport))?.cursor,
+        64
+    );
+    Ok(())
+}

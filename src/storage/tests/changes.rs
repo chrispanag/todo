@@ -226,6 +226,44 @@ fn restored_databases_have_independent_receipts_and_no_echo() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn existing_enrollment_tracks_queue_changes_across_connections() -> Result<()> {
+    use crate::{pairing::SyncKey, sync::SyncEngine};
+    let dir = tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let (key, _) = store.add_title(TodoView::Personal, "Initial")?;
+    SyncEngine::with_key(Store::open(dir.path())?, "test", &SyncKey::generate()?)?
+        .enroll_fixture()?;
+    let pending = store.pending_changes()?;
+    // Reproduce an already enrolled v5 database from before queue tracking.
+    store.db.execute_batch(
+        "DROP TRIGGER queue_insert; DROP TRIGGER queue_revision; DROP TRIGGER queue_delete;
+         DROP TABLE sync_queue_generation;",
+    )?;
+    let observer = Store::open(dir.path())?;
+    assert_eq!(observer.pending_changes()?, pending);
+    let initial = observer.sync_stamp()?;
+    store.set_sync_paused(true)?;
+    assert_eq!(observer.sync_stamp()?, initial);
+    store.write(Some(key), Some(&todo("Edited")))?;
+    let edited = observer.sync_stamp()?;
+    assert_eq!(initial.0, edited.0);
+    assert_ne!(initial.1, edited.1);
+    let tx = store.db.transaction()?;
+    tx.execute("DELETE FROM pending_changes", [])?;
+    tx.rollback()?;
+    assert_eq!(observer.sync_stamp()?, edited);
+    let receipts: Vec<_> = store.pending_changes()?.iter().map(|p| p.receipt).collect();
+    let tx = store.db.transaction()?;
+    Store::acknowledge_in(&tx, &receipts)?;
+    tx.commit()?;
+    let cleared = observer.sync_stamp()?;
+    assert_ne!(edited.1, cleared.1);
+    store.add_title(TodoView::Work, "Work")?;
+    assert_ne!(observer.sync_stamp()?.1, cleared.1);
+    Ok(())
+}
+
 fn version_four(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("todos.sqlite3"))?;
     db.execute_batch(include_str!("../../schema.sql"))?;

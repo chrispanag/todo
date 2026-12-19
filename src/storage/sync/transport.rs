@@ -30,6 +30,14 @@ pub trait Transport: Sync {
     /// Fetch from an inclusive cursor, retaining history across app restarts.
     fn fetch(&self, cursor: usize) -> impl Future<Output = Result<Page>> + Send;
 
+    /// Optional session-local memoization for idle polls. A result may only
+    /// be reused for the same provider version and checkpoint. Never use
+    /// this shortcut to authorize a write.
+    fn tip_verified(&self, _cursor: usize, _tag: [u8; 16]) -> bool {
+        false
+    }
+    fn remember_tip(&self, _cursor: usize, _tag: [u8; 16]) {}
+
     /// Atomically append if the head equals cursor. Never overwrite a slot.
     /// The next fetch must prove the result via the slot or a covering snapshot.
     fn append(

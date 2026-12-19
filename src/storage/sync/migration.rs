@@ -60,28 +60,11 @@ impl SyncEngine {
         &mut self,
         transport: &mut impl Transport,
     ) -> Result<SyncReport> {
-        let before = self.cursor()?;
-        let position = match self.sync(transport).await {
+        let position = match self
+            .exchange(transport, super::SyncMode::ManualImport)
+            .await
+        {
             Err(error) => error.downcast::<NeedsBinding>()?.0,
-            // A fully caught-up older Mac may have no edits to publish. Bind
-            // its existing prefix too, so another device can verify a repair.
-            Ok(report) if before > 0 && before == report.cursor => {
-                let last = fetch(transport, &self.key.scope, before - 1).await?;
-                ensure!(last.head >= before, "relay lost history");
-                if !legacy(&last.batches[0]) {
-                    return Ok(report);
-                }
-                let pos = super::Checkpoint::read(&self.store.db)?.position;
-                if self
-                    .key
-                    .verify_legacy_prefix(transport, pos)
-                    .await?
-                    .is_some()
-                {
-                    return self.sync(transport).await;
-                }
-                pos
-            }
             Ok(report) => return Ok(report),
         };
         ensure!(transport.scope() == self.key.scope, "sync scope changed");
@@ -90,12 +73,9 @@ impl SyncEngine {
         let marker = self.key.seal(position, &[])?;
         let outcome = self.key.append_at(transport, position, &marker).await?;
         let readback = fetch(transport, &self.key.scope, position.cursor).await?;
-        let actual = readback
-            .batches
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("migration marker is not visible"))?;
         ensure!(
-            (*actual == marker) == (outcome == super::AppendOutcome::Accepted),
+            self.key.confirms_slot(position, &marker, &readback)?
+                == (outcome == super::AppendOutcome::Accepted),
             "migration result disagrees with history"
         );
         self.sync(transport).await
@@ -177,26 +157,68 @@ impl SyncEngine {
             }
         }
         ensure!(scoped, "Run Sync Now on your updated Mac first.");
-        ensure!(
-            check(&store.db)? == initial,
-            "Sync changed during pairing recovery."
-        );
-        save(&scope)?;
-        let tx = store
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure!(
-            check(&tx)? == initial,
-            "Sync changed during pairing recovery."
-        );
+        // A provisional store has no scoped SQLite state to switch. For an
+        // enrolled store journal the exact rejected outbox before touching
+        // Keychain. No SQLite lock is held during the Keychain call.
         if initial.0 {
-            // Drop only the rejected envelope. Do not acknowledge any local
-            // revisions. The next sync merges and stages them with the new key.
+            let tx = store
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            ensure!(
+                check(&tx)? == initial,
+                "Sync changed during pairing recovery."
+            );
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sync_pairing_recovery (
+                    new_scope BLOB PRIMARY KEY, old_scope BLOB NOT NULL,
+                    batch BLOB, receipts BLOB
+                ) STRICT;",
+            )?;
             tx.execute(
-                "UPDATE sync_checkpoint SET scope=?1,batch=NULL,receipts=NULL WHERE singleton=1",
+                "INSERT OR REPLACE INTO sync_pairing_recovery(new_scope,old_scope,batch,receipts)
+                 SELECT ?1,scope,batch,receipts FROM sync_checkpoint WHERE singleton=1",
                 [new],
             )?;
+            tx.commit()?;
+        } else {
+            ensure!(
+                check(&store.db)? == initial,
+                "Sync changed during pairing recovery."
+            );
         }
+        save(&scope)?;
+        if initial.0 {
+            Self::finish_recovery(&store, &new)?;
+        }
+        Ok(())
+    }
+
+    // Only the matching Keychain key can complete a prepared repair. A failed
+    // Keychain save leaves the old checkpoint and all pending edits intact.
+    pub(super) fn finish_recovery(store: &super::Store, fingerprint: &[u8; 32]) -> Result<()> {
+        if !store.db.table_exists(None, "sync_pairing_recovery")?
+            || !store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_pairing_recovery WHERE new_scope=?1)",
+                [fingerprint],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+        let tx = store.db.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE sync_checkpoint SET scope=?1,batch=NULL,receipts=NULL
+             WHERE singleton=1 AND cursor=0 AND EXISTS(
+                 SELECT 1 FROM sync_pairing_recovery r WHERE r.new_scope=?1
+                 AND r.old_scope=sync_checkpoint.scope
+                 AND r.batch IS sync_checkpoint.batch AND r.receipts IS sync_checkpoint.receipts
+             )",
+            [fingerprint],
+        )?;
+        ensure!(changed == 1, "Sync changed during pairing recovery.");
+        // Clear only the rejected envelope. The normal queue retains all
+        // revisions and will be merged and re-encrypted on the next pass.
+        tx.execute("DELETE FROM sync_pairing_recovery", [])?;
         tx.commit()?;
         Ok(())
     }

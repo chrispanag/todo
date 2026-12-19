@@ -5,6 +5,7 @@ use pollster::block_on;
 unsafe extern "C" {
     fn todos_cloud_fake_new() -> *mut NSObject;
     fn todos_cloud_fake_session(cloud: &NSObject) -> *mut TDCloudSession;
+    fn todos_cloud_fake_swap_after_read(cloud: &NSObject, replacement: &NSObject);
     fn todos_cloud_fake_fault(cloud: &NSObject, fault: &NSString);
     fn todos_cloud_fake_finish_cancelled(cloud: &NSObject) -> bool;
     fn todos_cloud_fake_upload_removed(cloud: &NSObject) -> bool;
@@ -20,6 +21,10 @@ impl Fake {
 
     pub(crate) fn finish_cancelled(&self) -> bool {
         unsafe { todos_cloud_fake_finish_cancelled(&self.0) }
+    }
+
+    pub(crate) fn swap_after_read(&self, replacement: &Self) {
+        unsafe { todos_cloud_fake_swap_after_read(&self.0, &replacement.0) };
     }
 
     pub(crate) fn fault(&self, name: &str) {
@@ -38,6 +43,63 @@ impl Fake {
             env,
         ))
     }
+}
+
+#[test]
+fn stalled_foreground_request_cancels_and_retries_the_staged_upload() -> Result<()> {
+    use crate::{model::TodoView, pairing::SyncKey, storage::Store, sync::SyncEngine};
+    let fake = Fake::new();
+    let mut transport = fake.open()?;
+    transport.request_timeout = Duration::from_millis(100);
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    store.add_title(TodoView::Work, "queued")?;
+    let key = SyncKey::generate()?;
+    let mut engine = SyncEngine::with_key(store, transport.scope(), &key)?;
+    fake.fault("stall-save");
+    let error = block_on(engine.sync_batched(&mut transport)).unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    assert!(fake.finish_cancelled());
+    assert!(block_on(transport.fetch(0)).is_err());
+    drop(engine);
+    fake.fault("");
+    let mut fresh = fake.open()?;
+    let store = Store::open(dir.path())?;
+    assert_eq!(store.sync_pending()?, Some(true));
+    let mut retry = SyncEngine::with_key(store, fresh.scope(), &key)?;
+    assert_eq!(block_on(retry.sync_batched(&mut fresh))?.accepted, 1);
+    assert_eq!(block_on(retry.sync_batched(&mut fresh))?.cursor, 1);
+    assert_eq!(Store::open(dir.path())?.sync_pending()?, Some(false));
+    Ok(())
+}
+
+#[test]
+fn idle_tip_cache_requires_matching_version_position_and_freshness() -> Result<()> {
+    let fake = Fake::new();
+    let transport = fake.open()?;
+    let observe = |version: &str| {
+        transport
+            .head
+            .lock()
+            .unwrap()
+            .observe(Some(version.to_owned()))
+    };
+    observe("first");
+    transport.remember_tip(64, [1; 16]);
+    observe("first");
+    assert!(transport.tip_verified(64, [1; 16]));
+    assert!(!transport.tip_verified(64, [2; 16]));
+    assert!(!transport.tip_verified(65, [1; 16]));
+    assert!(!fake.open()?.tip_verified(64, [1; 16]));
+    observe("second");
+    assert!(!transport.tip_verified(64, [1; 16]));
+    transport.remember_tip(64, [1; 16]);
+    transport.head.lock().unwrap().verified.as_mut().unwrap().2 -= Duration::from_secs(61);
+    assert!(!transport.tip_verified(64, [1; 16]));
+    transport.head.lock().unwrap().observe(None);
+    transport.remember_tip(64, [1; 16]);
+    assert!(!transport.tip_verified(64, [1; 16]));
+    Ok(())
 }
 
 #[test]

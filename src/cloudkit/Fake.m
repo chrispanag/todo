@@ -19,6 +19,8 @@ static NSError *Error(CKErrorCode code) {
 @property(nonatomic, strong) NSURL *lastUpload;
 @property(nonatomic, strong) CKRecordZoneSubscription *subscription;
 @property(nonatomic) NSUInteger saves;
+@property(nonatomic, strong) TDFakeCloud *replacement;
+@property(nonatomic, strong) NSMapTable<CKRecord *, CKRecord *> *observedHeads;
 @property(nonatomic, strong) CKModifyRecordsOperation *stalled;
 @end
 
@@ -69,6 +71,7 @@ static NSError *Error(CKErrorCode code) {
 - (void)fetchRecordWithID:(CKRecordID *)key completionHandler:(void (^)(CKRecord *, NSError *))reply {
     CKRecord *record = [self.records[key] copy];
     if ([key.recordName isEqual:@"head"]) {
+        if (record) [self.observedHeads setObject:self.records[key] forKey:record];
         if ([self.fault isEqual:@"no-head"]) record = nil;
         if ([self.fault isEqual:@"bad-head"]) record[@"nextCursor"] = @(-1);
     }
@@ -89,6 +92,10 @@ static NSError *Error(CKErrorCode code) {
                 if (![self.fault isEqual:@"gap"]) results[key] = self.records[key];
             }
             if ([self.fault isEqual:@"switch-during-read"]) self.fault = @"switch";
+            if (self.replacement && [fetch.recordIDs.lastObject.recordName isEqual:@"batch-63"]) {
+                self.records = [self.replacement.records mutableCopy];
+                self.replacement = nil;
+            }
             fetch.fetchRecordsCompletionBlock(results, results.count == fetch.recordIDs.count
                 ? nil : Error(CKErrorPartialFailure));
             return;
@@ -96,6 +103,11 @@ static NSError *Error(CKErrorCode code) {
         CKModifyRecordsOperation *save = (id)operation;
         CKRecord *head = save.recordsToSave.firstObject;
         CKRecord *batch = save.recordsToSave.lastObject;
+        // Object identity models the version from which this head was read.
+        if ([self.observedHeads objectForKey:head] != self.records[head.recordID]) {
+            save.modifyRecordsCompletionBlock(nil, nil, Error(CKErrorServerRecordChanged));
+            return;
+        }
         BOOL compact = save.recordIDsToDelete.count > 0;
         if (compact) {
             if (![batch.recordID.recordName isEqual:@"batch-0"] ||
@@ -160,6 +172,8 @@ static NSError *Error(CKErrorCode code) {
 
 TDFakeCloud *todos_cloud_fake_new(void) NS_RETURNS_RETAINED {
     TDFakeCloud *cloud = [TDFakeCloud new];
+    cloud.observedHeads = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                              valueOptions:NSPointerFunctionsWeakMemory];
     cloud.records = [NSMutableDictionary dictionary];
     cloud.assets = [NSMutableArray array];
     return cloud;
@@ -169,6 +183,10 @@ TDCloudSession *todos_cloud_fake_session(TDFakeCloud *cloud) NS_RETURNS_RETAINED
     TDCloudSession *session = [[TDCloudSession alloc] initWithContainer:(id)cloud];
     cloud.openingSession = session;
     return session;
+}
+
+void todos_cloud_fake_swap_after_read(TDFakeCloud *cloud, TDFakeCloud *replacement) {
+    cloud.replacement = replacement;
 }
 
 void todos_cloud_fake_fault(TDFakeCloud *cloud, NSString *fault) {

@@ -80,6 +80,9 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 // Keep the server change tag observed with the final slot. A replacement
 // between Rust's prefix check and the atomic save must invalidate the save.
 @property(atomic, strong) CKRecord *observedHead;
+// Retain the head from the start of prefix verification across page reads.
+// The atomic save must use that exact server change tag.
+@property(atomic, strong) CKRecord *compactionHead;
 @property(nonatomic, strong) NSHashTable<CKDatabaseOperation *> *operations;
 @property(atomic) NSTimeInterval checkSubscriptionAfter;
 @end
@@ -246,10 +249,11 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
 
 - (void)fetch:(int64_t)cursor reply:(TDPageReply)completion {
     [self readHead:cursor completion:^(CKRecord *record, int64_t head, NSString *failure) {
-        if (failure) return completion(0, nil, failure);
-        TDPageReply reply = ^(int64_t next, NSArray<NSData *> *page, NSString *problem) {
+        if (failure) return completion(0, nil, nil, failure);
+        void (^reply)(int64_t, NSArray<NSData *> *, NSString *) = ^(int64_t next, NSArray<NSData *> *page, NSString *problem) {
+            if (cursor == 0) self.compactionHead = problem ? nil : record;
             self.observedHead = !problem && cursor == next - 1 ? record : nil;
-            completion(next, page, problem);
+            completion(next, page, record.recordChangeTag, problem);
         };
         if (head == cursor) {
             [self verify:^(NSString *problem) { reply(head, @[], problem); }];
@@ -317,8 +321,11 @@ typedef void (^HeadReply)(CKRecord *record, int64_t head, NSString *error);
            end:(int64_t)end head:(int64_t)expected reply:(TDWriteReply)reply {
     if (first < 1 || first >= end || end > expected || end - first > 128)
         return reply(0, @"Invalid compaction range");
-    [self readHead:expected completion:^(CKRecord *record, int64_t head, NSString *failure) {
-        if (failure || head != expected) return reply(0, failure);
+    CKRecord *record = self.compactionHead;
+    self.compactionHead = nil;
+    if (!record || [record[@"nextCursor"] longLongValue] != expected) return reply(0, nil);
+    [self verify:^(NSString *failure) {
+        if (failure) return reply(0, failure);
         CKRecordID *key = [self slot:0];
         [self.database fetchRecordWithID:key completionHandler:^(CKRecord *batch, NSError *error) {
             if (error) return reply(0, Failure(@"Could not check sync snapshot", error));

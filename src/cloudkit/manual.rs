@@ -191,6 +191,9 @@ async fn execute(
 ) -> Result<(SyncReport, bool)> {
     let settings = settings().context("CloudKit is not configured in this build.")?;
     let _pass = Pass::begin()?;
+    if automatic {
+        super::automatic::started();
+    }
     let result = exchange(settings, open, automatic, background).await;
     super::automatic::completed(
         result.as_ref().ok().map(|(_, changed)| *changed),
@@ -291,6 +294,22 @@ async fn exchange(
     Ok((report, changed))
 }
 
+#[cfg(any(feature = "ios", test))]
+pub(crate) async fn recover(store: Store, candidate: SyncKey) -> Result<()> {
+    let settings = settings().context("CloudKit is not configured in this build.")?;
+    let _pass = Pass::begin()?;
+    ensure!(
+        retry_after().is_zero(),
+        "iCloud is busy. Please retry later."
+    );
+    let original = SyncKey::load()?;
+    let transport = CloudKitTransport::connect(&settings.container, settings.environment).await?;
+    SyncEngine::recover_pairing(store, &transport, &original, &candidate, |scope| {
+        original.save_recovery(scope, &candidate)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,20 +405,4 @@ mod tests {
         assert_eq!(Store::open(dir.path())?.sync_pending()?, Some(false));
         Ok(())
     }
-}
-
-#[cfg(any(feature = "ios", test))]
-pub(crate) async fn recover(store: Store, candidate: SyncKey) -> Result<()> {
-    let settings = settings().context("CloudKit is not configured in this build.")?;
-    let _pass = Pass::begin()?;
-    ensure!(
-        retry_after().is_zero(),
-        "iCloud is busy. Please retry later."
-    );
-    let original = SyncKey::load()?;
-    let transport = CloudKitTransport::connect(&settings.container, settings.environment).await?;
-    SyncEngine::recover_pairing(store, &transport, &original, &candidate, |scope| {
-        original.save_recovery(scope, &candidate)
-    })
-    .await
 }

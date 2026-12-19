@@ -7,7 +7,7 @@
 @end
 
 typedef void (^TDOpenReply)(NSString *account, NSString *error);
-typedef void (^TDPageReply)(int64_t head, NSArray<NSData *> *batches, NSString *error);
+typedef void (^TDPageReply)(int64_t head, NSArray<NSData *> *batches, NSString *version, NSString *error);
 typedef void (^TDWriteReply)(int32_t saved, NSString *error);
 
 TDCloudSession *todos_cloud_create(NSString *identifier) NS_RETURNS_RETAINED;

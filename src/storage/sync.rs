@@ -53,7 +53,48 @@ pub struct SyncReport {
     pub conflicts: usize,
 }
 
+#[derive(PartialEq, Eq)]
+enum SyncMode {
+    Standard,
+    Batched,
+    ManualImport,
+}
+
 impl BatchKey {
+    async fn check_tip(&self, transport: &impl Transport, at: crypto::Position) -> Result<Page> {
+        ensure!(at.cursor > 0, "missing checkpoint");
+        let page = fetch(transport, &self.scope, at.cursor - 1).await?;
+        ensure!(page.head >= at.cursor, "relay lost history");
+        let previous = &page.batches[0];
+        let matches = match compaction::Snapshot::read(self, previous, at.cursor - 1, page.head)? {
+            Some(snapshot) => snapshot.contains(at),
+            None => at.matches_tip(previous),
+        };
+        ensure!(
+            matches,
+            "iCloud history differs from this device’s checkpoint. Sync stopped."
+        );
+
+        Ok(page)
+    }
+
+    fn confirms_slot(&self, at: crypto::Position, bytes: &[u8], page: &Page) -> Result<bool> {
+        let actual = page
+            .batches
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("append is not visible"))?;
+        match compaction::Snapshot::read(self, actual, at.cursor, page.head)? {
+            Some(snapshot) => {
+                ensure!(
+                    page.batches.len() == 1 && snapshot.contains(at),
+                    "snapshot differs from checkpoint"
+                );
+                Ok(snapshot.accepted(at.cursor, bytes))
+            }
+            None => Ok(actual == bytes),
+        }
+    }
+
     // Comparing cursors alone cannot distinguish a recreated zone at the
     // same length. Check the chain tip immediately before every write,
     // including migration markers. CloudKit saves with this read's change tag.
@@ -64,30 +105,12 @@ impl BatchKey {
         bytes: &[u8],
     ) -> Result<AppendOutcome> {
         if at.cursor > 0 {
-            let page = fetch(transport, &self.scope, at.cursor - 1).await?;
-            ensure!(page.head >= at.cursor, "relay lost history");
-            let previous = &page.batches[0];
-            let matches =
-                match compaction::Snapshot::read(self, previous, at.cursor - 1, page.head)? {
-                    Some(snapshot) => snapshot.contains(at),
-                    None => at.matches_tip(previous),
-                };
-            ensure!(
-                matches,
-                "iCloud history differs from this device’s checkpoint. Upload stopped."
-            );
+            let page = self.check_tip(transport, at).await?;
             if page.head > at.cursor {
                 // A competing append or a retry after a lost response.
                 let occupied = fetch(transport, &self.scope, at.cursor).await?;
                 ensure!(occupied.head >= page.head, "relay lost history");
-                let actual = &occupied.batches[0];
-                let accepted =
-                    match compaction::Snapshot::read(self, actual, at.cursor, occupied.head)? {
-                        Some(snapshot) => {
-                            snapshot.contains(at) && snapshot.accepted(at.cursor, bytes)
-                        }
-                        None => actual == bytes,
-                    };
+                let accepted = self.confirms_slot(at, bytes, &occupied)?;
                 return Ok(if accepted {
                     AppendOutcome::Accepted
                 } else {
@@ -118,6 +141,8 @@ impl SyncEngine {
         let fingerprint = key.checkpoint_scope(scope);
         let provisional = !enrolled(&store.db)?;
         if !provisional {
+            #[cfg(any(feature = "ios", test))]
+            Self::finish_recovery(&store, &fingerprint)?;
             Checkpoint::check_scope(&store.db, &fingerprint)?;
             Checkpoint::read(&store.db)?;
         }
@@ -170,7 +195,7 @@ impl SyncEngine {
     /// pull and rebase. Bound work under continuous contention or local edits.
     /// On error or cancellation, a later pass resumes from durable state.
     pub async fn sync(&mut self, transport: &mut impl Transport) -> Result<SyncReport> {
-        self.exchange(transport, false).await
+        self.exchange(transport, SyncMode::Standard).await
     }
 
     // Leave concurrent edits unstaged so they can coalesce with later saves.
@@ -178,15 +203,16 @@ impl SyncEngine {
         &mut self,
         transport: &mut impl Transport,
     ) -> Result<SyncReport> {
-        self.exchange(transport, true).await
+        self.exchange(transport, SyncMode::Batched).await
     }
 
     async fn exchange(
         &mut self,
         transport: &mut impl Transport,
-        batch: bool,
+        mode: SyncMode,
     ) -> Result<SyncReport> {
         const MAX_APPENDS: usize = 8;
+        let before = self.cursor()?;
         let mut report = SyncReport::default();
         self.pull(transport, None).await?;
         while let Some(upload) = retry_busy(|| self.prepare())? {
@@ -200,7 +226,7 @@ impl SyncEngine {
             match outcome {
                 AppendOutcome::Accepted => {
                     report.accepted += 1;
-                    if batch {
+                    if mode == SyncMode::Batched {
                         break;
                     }
                 }
@@ -208,6 +234,31 @@ impl SyncEngine {
             }
         }
         report.cursor = self.cursor()?;
+        // Equal lengths do not establish that this is the same history.
+        // Manual sync always verifies, even on a previously used session.
+        if before > 0 && before == report.cursor {
+            let at = Checkpoint::position(&self.store.db)?;
+            ensure!(at.cursor == before, "another worker advanced the cursor");
+            let manual = mode == SyncMode::ManualImport;
+            if manual || !transport.tip_verified(before, at.previous) {
+                let last = self.key.check_tip(transport, at).await?;
+                if manual && crypto::legacy(&last.batches[0]) {
+                    if self
+                        .key
+                        .verify_legacy_prefix(transport, at)
+                        .await?
+                        .is_none()
+                    {
+                        return Err(migration::NeedsBinding(at).into());
+                    }
+                    // A concurrent compaction has already bound the history.
+                    self.pull(transport, None).await?;
+                    report.cursor = self.cursor()?;
+                } else if last.head == before {
+                    transport.remember_tip(before, at.previous);
+                }
+            }
+        }
         Ok(report)
     }
 

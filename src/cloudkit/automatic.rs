@@ -12,15 +12,20 @@ use std::{
 struct Schedule {
     next: Option<Instant>,
     retry_until: Option<Instant>,
-    // First queued edit, last change and the pending revision fingerprint.
-    batch: Option<(Instant, Instant, (i64, u64))>,
+    wake_pending: bool,
+    // First queued edit, last change and the outline and queue revisions.
+    batch: Option<(Instant, Instant, (i64, i64))>,
     idle: u8,
     last_success: Option<chrono::DateTime<chrono::Local>>,
     failures: u8,
 }
 
 impl Schedule {
-    fn due(&mut self, now: Instant, edits: Option<(i64, u64)>, wake: bool) -> bool {
+    fn due(&mut self, now: Instant, edits: Option<(i64, i64)>, wake: bool) -> bool {
+        // A timer tick can observe a push during backoff, or lose the race
+        // for the worker. Keep it until an automatic pass actually starts.
+        self.wake_pending |= wake;
+        let wake = self.wake_pending;
         if self.retry_until.is_some_and(|until| now < until) {
             return false;
         }
@@ -49,6 +54,10 @@ impl Schedule {
         }
         self.next.is_none_or(|next| now >= next)
             || (self.failures == 0 && (edits.is_some() || wake))
+    }
+
+    fn started(&mut self) {
+        self.wake_pending = false;
     }
 
     fn complete(&mut self, now: Instant, changed: Option<bool>, retry_after: Duration) {
@@ -158,6 +167,10 @@ pub fn due(store: &Store, activated: bool) -> bool {
         .due(Instant::now(), edits, activated || pushed)
 }
 
+pub(super) fn started() {
+    SCHEDULE.lock().unwrap().started();
+}
+
 pub(super) fn completed(changed: Option<bool>, retry_after: Duration) {
     SCHEDULE
         .lock()
@@ -194,6 +207,7 @@ mod tests {
         assert!(!schedule.due(now + Duration::from_secs(59), None, false));
         assert!(schedule.due(now + Duration::from_secs(60), None, false));
         assert!(schedule.due(now, None, true));
+        schedule.started();
         assert!(!schedule.due(now, Some((1, 1)), false));
         schedule.complete(now, Some(false), Duration::ZERO);
         assert!(schedule.due(now + Duration::from_secs(5), None, false));
@@ -216,7 +230,7 @@ mod tests {
         assert!(schedule.due(at(1200), Some((2, 2)), false));
         schedule.complete(at(1200), Some(true), Duration::ZERO);
         for n in 0..5 {
-            assert!(!schedule.due(at(1600 + 400 * n), Some((2, n)), false));
+            assert!(!schedule.due(at(1600 + 400 * n), Some((2, n as i64)), false));
         }
         assert!(schedule.due(at(3600), Some((2, 6)), false));
         schedule.complete(at(3600), Some(true), Duration::ZERO);
@@ -230,9 +244,11 @@ mod tests {
         schedule.complete(now, None, Duration::ZERO);
         assert!(!schedule.due(now, Some((1, 1)), true));
         assert!(schedule.due(now + Duration::from_secs(2), Some((1, 1)), false));
+        schedule.started();
         schedule.complete(now, None, Duration::from_secs(60));
         assert!(!schedule.due(now + Duration::from_secs(59), Some((1, 1)), true));
         assert!(schedule.due(now + Duration::from_secs(60), Some((1, 1)), false));
+        schedule.started();
         schedule.complete(now, Some(false), Duration::ZERO);
         assert!(!schedule.due(now, Some((1, 1)), false));
     }
@@ -265,6 +281,25 @@ mod tests {
         Store::open(dir.path())?.write(Some(key), None)?;
         assert_ne!(ui.sync_stamp()?, stamp);
         Ok(())
+    }
+
+    #[test]
+    fn push_survives_server_delay_and_a_lost_worker_race() {
+        let mut schedule = Schedule::default();
+        let now = Instant::now();
+        for _ in 0..15 {
+            schedule.complete(now, Some(false), Duration::from_secs(8));
+        }
+        let at = |s| now + Duration::from_secs(s);
+        assert!(!schedule.due(at(2), None, true));
+        assert!(!schedule.due(at(7), None, false));
+        // Normal idle polling would wait a full minute. No new push arrives.
+        assert!(schedule.due(at(8), None, false));
+        assert!(schedule.due(at(9), Some((1, 1)), false));
+        schedule.started();
+        schedule.complete(at(9), Some(false), Duration::ZERO);
+        assert!(!schedule.due(at(10), None, false));
+        assert!(schedule.due(at(14), None, false));
     }
 
     #[test]

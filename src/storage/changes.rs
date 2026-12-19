@@ -68,26 +68,37 @@ impl Store {
         }
     }
 
-    // Only queued revisions participate in debounce. Drafts and preferences
-    // also change SQLite's connection-wide counters but never go to iCloud.
-    pub(crate) fn sync_stamp(&self) -> Result<(i64, u64)> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let tx = self.db.unchecked_transaction()?;
-        let outline = tx.query_row(
-            "SELECT CASE WHEN outline_pending THEN outline_revision ELSE 0 END FROM change_tracking",
-            [], |row| row.get(0))?;
-        let mut revisions = DefaultHasher::new();
-        {
-            let mut stmt =
-                tx.prepare_cached("SELECT todo_id,revision FROM pending_changes ORDER BY todo_id")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                row.get_ref(0)?.as_blob()?.hash(&mut revisions);
-                row.get::<_, i64>(1)?.hash(&mut revisions);
-            }
-        }
-        tx.commit()?;
-        Ok((outline, revisions.finish()))
+    // Install only for enrolled stores. Existing v5 databases can add the
+    // counter without rewriting the queue or changing receipt revisions.
+    pub(super) fn track_sync_queue(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_queue_generation (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                generation INTEGER NOT NULL
+             ) STRICT;
+             INSERT OR IGNORE INTO sync_queue_generation VALUES(1,0);
+             CREATE TRIGGER IF NOT EXISTS queue_insert AFTER INSERT ON pending_changes BEGIN
+                UPDATE sync_queue_generation SET generation=generation+1;
+             END;
+             CREATE TRIGGER IF NOT EXISTS queue_revision AFTER UPDATE ON pending_changes BEGIN
+                UPDATE sync_queue_generation SET generation=generation+1;
+             END;
+             CREATE TRIGGER IF NOT EXISTS queue_delete AFTER DELETE ON pending_changes BEGIN
+                UPDATE sync_queue_generation SET generation=generation+1;
+             END;",
+        )?;
+        Ok(())
+    }
+
+    // One row per table, regardless of queue size. Drafts and preferences
+    // never touch either counter. Read both in the same SQLite snapshot.
+    pub(crate) fn sync_stamp(&self) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT CASE WHEN outline_pending THEN outline_revision ELSE 0 END, generation
+             FROM change_tracking CROSS JOIN sync_queue_generation",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     pub(crate) fn sync_counts(&self) -> Result<(i64, i64)> {
